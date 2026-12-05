@@ -37,19 +37,16 @@ pub struct Expect {
     pub mug_top: [f64; 2],
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub struct Found {
     /// Ось бутылки на столе.
     pub bottle: [f64; 2],
-    pub bottle_shoulder_z: f64,
     pub mug_center: [f64; 2],
     pub mug_rim: f64,
     /// Внутренний радиус кружки по краю.
     pub mug_radius: f64,
-    pub mug_outer: f64,
-    /// Смещение глубины, снятое по столу, м.
-    pub bias: f64,
-    pub table_points: usize,
+
 }
 
 /// Несколько кадров глубины для отбора согласованных отсчётов по каждому пикселю.
@@ -270,8 +267,16 @@ fn label_inliers(
     })
 }
 
-/// Найти бутылку и кружку по накопленным кадрам. `tcp`, `r` — поза центра захвата по энкодерам.
-pub fn find(stack: &Stack, cam: &Camera, expect: &Expect, tcp: V3, r: &Mat) -> Result<Found, String> {
+/// Бутылка, кружка и калибровка кадра обрабатываются независимо.
+pub struct Scene {
+    origin: V3,
+    points: Vec<Option<V3>>,
+    depth: Vec<f64>,
+    pub bias: f64,
+    pub table_points: usize,
+}
+
+pub fn scene(stack: &Stack, cam: &Camera, tcp: V3, r: &Mat) -> Result<Scene, String> {
     let origin = add(tcp, apply(r, cam.mount));
     let (w, h) = (cam.width, cam.height);
     let ray = |i: usize| -> V3 {
@@ -315,70 +320,184 @@ pub fn find(stack: &Stack, cam: &Camera, expect: &Expect, tcp: V3, r: &Mat) -> R
             depth[i] = d;
         }
     }
-    let (center, bottle_shoulder_z) = bottle_axis(&points, origin, expect)?;
-    // Осколки глубины бутылки могут иметь высоту кружки. Исключаем её окрестность по найденной оси.
-    for point in &mut points {
-        if point.is_some_and(|p| (p[0] - center[0]).hypot(p[1] - center[1]) < expect.label_radius + 0.018) {
-            *point = None;
-        }
+    Ok(Scene { origin, points, depth, bias, table_points })
+}
+
+impl Scene {
+    pub fn bottle(&self, expect: &Expect) -> Result<([f64; 2], f64), String> {
+        bottle_axis(&self.points, self.origin, expect)
     }
-    // Связные куски кружки: соседи по кадру с глубиной ближе 15 мм.
-    let mut label = vec![usize::MAX; w * h];
-    let mut pieces: Vec<Vec<usize>> = Vec::new();
-    for start in 0..w * h {
-        if points[start].is_none() || label[start] != usize::MAX {
-            continue;
-        }
-        let id = pieces.len();
-        let mut piece = vec![start];
-        label[start] = id;
-        let mut k = 0;
-        while k < piece.len() {
-            let i = piece[k];
-            k += 1;
-            let (x, y) = (i % w, i / w);
-            let mut near = Vec::with_capacity(4);
-            if x > 0 { near.push(i - 1) }
-            if x + 1 < w { near.push(i + 1) }
-            if y > 0 { near.push(i - w) }
-            if y + 1 < h { near.push(i + w) }
-            for j in near {
-                if points[j].is_some() && label[j] == usize::MAX && (depth[j] - depth[i]).abs() < 0.015 {
-                    label[j] = id;
-                    piece.push(j);
+
+    /// Наклон оси по изменению радиальных остатков этикетки с высотой.
+    pub fn bottle_lean(&self, center: [f64; 2], expect: &Expect) -> Option<f64> {
+        let [low, high] = expect.label_z;
+        let radius = expect.label_radius;
+        let mut normal = [[0.0; 3]; 3];
+        let mut rhs = [0.0; 3];
+        let points: Vec<_> = self.points.iter().flatten().copied().collect();
+        for (p, d) in label_inliers(&points, center, self.origin, radius) {
+            if p[2] < low + 0.003 || p[2] > high - 0.003 {
+                continue;
+            }
+            let h = (p[2] - 0.5 * (low + high)) / (high - low);
+            let row = [1.0, h * (p[0] - center[0]) / d, h * (p[1] - center[1]) / d];
+            for i in 0..3 {
+                rhs[i] += row[i] * (d - radius);
+                for j in 0..3 {
+                    normal[i][j] += row[i] * row[j];
                 }
             }
         }
-        pieces.push(piece);
+        let fit = solve3(normal, rhs)?;
+        Some((fit[1].hypot(fit[2]) / (high - low)).atan())
     }
-    let top = |piece: &[usize]| {
-        let mut z: Vec<f64> = piece.iter().map(|&i| points[i].expect("точка куска")[2]).collect();
-        percentile(&mut z, 0.99)
+
+    pub fn mug(mut self, cam: &Camera, expect: &Expect, exclude: Option<[f64; 2]>) -> Result<crate::Mug, String> {
+        let (w, h) = (cam.width, cam.height);
+        let points = &mut self.points;
+        let depth = &self.depth;
+        if let Some(center) = exclude {
+            // Осколки бутылки могут иметь высоту края кружки.
+            for point in points.iter_mut() {
+                if point.is_some_and(|p| (p[0] - center[0]).hypot(p[1] - center[1]) < expect.label_radius + 0.018) {
+                    *point = None;
+                }
+            }
+        }
+        // Связные куски кружки: соседи по кадру с глубиной ближе 15 мм.
+        let mut label = vec![usize::MAX; w * h];
+        let mut pieces: Vec<Vec<usize>> = Vec::new();
+        for start in 0..w * h {
+            if points[start].is_none() || label[start] != usize::MAX {
+                continue;
+            }
+            let id = pieces.len();
+            let mut piece = vec![start];
+            label[start] = id;
+            let mut k = 0;
+            while k < piece.len() {
+                let i = piece[k];
+                k += 1;
+                let (x, y) = (i % w, i / w);
+                let mut near = Vec::with_capacity(4);
+                if x > 0 { near.push(i - 1) }
+                if x + 1 < w { near.push(i + 1) }
+                if y > 0 { near.push(i - w) }
+                if y + 1 < h { near.push(i + w) }
+                for j in near {
+                    if points[j].is_some() && label[j] == usize::MAX && (depth[j] - depth[i]).abs() < 0.015 {
+                        label[j] = id;
+                        piece.push(j);
+                    }
+                }
+            }
+            pieces.push(piece);
+        }
+        let top = |piece: &[usize]| {
+            let mut z: Vec<f64> = piece.iter().map(|&i| points[i].expect("точка куска")[2]).collect();
+            percentile(&mut z, 0.99)
+        };
+        let mut mug: Option<(usize, f64)> = None;
+        for (id, piece) in pieces.iter().enumerate() {
+            if piece.len() < 40 {
+                continue;
+            }
+            let t = top(piece);
+            if (expect.mug_top[0]..=expect.mug_top[1]).contains(&t) && mug.is_none_or(|(m, _)| pieces[m].len() < piece.len()) {
+                mug = Some((id, t));
+            }
+        }
+        let (m, mug_rim) = mug.ok_or("кружка не найдена: нет куска с краем на нужной высоте")?;
+        // Край кружки: точки в 4 мм от верха, окружность.
+        let rim: Vec<[f64; 2]> = pieces[m]
+            .iter()
+            .filter_map(|&i| points[i].filter(|p| p[2] > mug_rim - 0.004).map(|p| [p[0], p[1]]))
+            .collect();
+        if rim.len() < 30 {
+            return Err(format!("мало точек края кружки: {}", rim.len()));
+        }
+        let (mug_center, _) = circle(&rim).ok_or("окружность края кружки не сошлась")?;
+        let mut radii: Vec<f64> = rim.iter().map(|p| (p[0] - mug_center[0]).hypot(p[1] - mug_center[1])).collect();
+        let mug_radius = percentile(&mut radii, 0.05);
+        let mug_outer = percentile(&mut radii, 0.95);
+        if !(0.022..=0.051).contains(&mug_radius) || mug_outer > 0.058 {
+            return Err("край кружки покрыт не полностью или не круглый".into());
+        }
+        Ok(crate::Mug { center: mug_center, rim_z: mug_rim, radius: mug_radius, outer: mug_outer })
+    }
+}
+
+/// Край в свежем кадре верхней камеры. Наклон и глубина камеры здесь постоянны.
+pub fn track_rim(data: &[u8], cam: &Camera, origin: V3, bias: f64, mug: crate::Mug) -> Option<crate::Mug> {
+    let depth = origin[2] - mug.rim_z;
+    let span = 2.5 * mug.outer;
+    let bound = |value: f64, extent: usize| value.clamp(0.0, extent as f64) as usize;
+    let limit = |axis, sign| {
+        if axis == 0 {
+            bound(cam.cx + cam.fx * (mug.center[1] - origin[1] + sign * span) / depth, cam.width)
+        } else {
+            bound(cam.cy + cam.fy * (mug.center[0] - origin[0] + sign * span) / depth, cam.height)
+        }
     };
-    let mut mug: Option<(usize, f64)> = None;
-    for (id, piece) in pieces.iter().enumerate() {
-        if piece.len() < 40 {
-            continue;
-        }
-        let t = top(piece);
-        if (expect.mug_top[0]..=expect.mug_top[1]).contains(&t) && mug.is_none_or(|(m, _)| pieces[m].len() < piece.len()) {
-            mug = Some((id, t));
+    let mut ring = Vec::new();
+    for row in limit(1, -1.0)..limit(1, 1.0) {
+        for col in limit(0, -1.0)..limit(0, 1.0) {
+            let i = 2 * (row * cam.width + col);
+            let [a, b]: [u8; 2] = data.get(i..i + 2)?.try_into().ok()?;
+            let d = f64::from(u16::from_le_bytes([a, b])) * 0.001 - bias;
+            if (d - depth).abs() <= 0.006 {
+                ring.push([origin[0] + (row as f64 + 0.5 - cam.cy) * d / cam.fy,
+                           origin[1] + (col as f64 + 0.5 - cam.cx) * d / cam.fx]);
+            }
         }
     }
-    let (m, mug_rim) = mug.ok_or("кружка не найдена: нет куска с краем на нужной высоте")?;
-    // Край кружки: точки в 4 мм от верха, окружность.
-    let rim: Vec<[f64; 2]> = pieces[m]
-        .iter()
-        .filter_map(|&i| points[i].filter(|p| p[2] > mug_rim - 0.004).map(|p| [p[0], p[1]]))
-        .collect();
-    if rim.len() < 30 {
-        return Err(format!("мало точек края кружки: {}", rim.len()));
+    if ring.len() < 30 {
+        return None;
     }
-    let (mug_center, _) = circle(&rim).ok_or("окружность края кружки не сошлась")?;
-    let mut radii: Vec<f64> = rim.iter().map(|p| (p[0] - mug_center[0]).hypot(p[1] - mug_center[1])).collect();
-    let mug_radius = percentile(&mut radii, 0.05);
-    let mug_outer = percentile(&mut radii, 0.95);
-    Ok(Found { bottle: center, bottle_shoulder_z, mug_center, mug_rim, mug_radius, mug_outer, bias, table_points })
+    // Части бутылки на той же высоте дают посторонние точки. Ищем поддержку
+    // кольца известного радиуса около прошлой позиции, затем уточняем окружность.
+    let radius = 0.5 * (mug.outer + mug.radius);
+    let band = 0.005;
+    let plausible = |p: &[f64; 2], c: [f64; 2]| {
+        let d2 = (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2);
+        ((radius - band).powi(2)..=(radius + band).powi(2)).contains(&d2)
+    };
+    let mut best = (mug.center, 0);
+    let step = 0.005;
+    let reach = (1.5 * mug.outer / step).ceil() as i32;
+    let stride = ring.len().div_ceil(300);
+    for dx in -reach..=reach {
+        for dy in -reach..=reach {
+            let center = [mug.center[0] + f64::from(dx) * step, mug.center[1] + f64::from(dy) * step];
+            let support = ring.iter().step_by(stride).filter(|p| plausible(p, center)).count();
+            if support > best.1 {
+                best = (center, support);
+            }
+        }
+    }
+    let points: Vec<_> = ring.into_iter().filter(|p| plausible(p, best.0)).collect();
+    if points.len() < 30 {
+        return None;
+    }
+    let (center, radius) = circle(&points)?;
+    let mut sectors = [false; 12];
+    for p in points {
+        let angle = (p[1] - center[1]).atan2(p[0] - center[0]);
+        let sector = ((angle + std::f64::consts::PI) * 12.0 / std::f64::consts::TAU) as usize % 12;
+        sectors[sector] = true;
+    }
+    if sectors.into_iter().filter(|&seen| seen).count() < 6 || (radius - mug.outer).abs() > 0.009 {
+        return None;
+    }
+    Some(crate::Mug { center, ..mug })
+}
+
+#[cfg(test)]
+fn find(stack: &Stack, cam: &Camera, expect: &Expect, tcp: V3, r: &Mat) -> Result<Found, String> {
+    let scene = scene(stack, cam, tcp, r)?;
+    let (bottle, _) = scene.bottle(expect)?;
+    let mug = scene.mug(cam, expect, Some(bottle))?;
+    Ok(Found { bottle, mug_center: mug.center, mug_rim: mug.rim_z, mug_radius: mug.radius })
 }
 
 #[cfg(test)]
@@ -474,6 +593,33 @@ mod tests {
             stack.add(&data, frame as u64).unwrap();
         }
         (stack, rotation)
+    }
+
+    #[test]
+    fn находит_сдвинутый_край_с_перекрытой_дугой() {
+        let origin = [0.68, 0.04, 0.68];
+        let mug = crate::Mug { center: [0.45, 0.1], rim_z: 0.095, radius: 0.037, outer: 0.041 };
+        let center = [0.479, 0.105];
+        let depth = origin[2] - mug.rim_z;
+        let bias = 0.002;
+        let make = |with_mug: bool| {
+            let mut data = Vec::new();
+            for row in 0..CAMERA.height {
+                for col in 0..CAMERA.width {
+                    let x = origin[0] + (row as f64 + 0.5 - CAMERA.cy) * depth / CAMERA.fy;
+                    let y = origin[1] + (col as f64 + 0.5 - CAMERA.cx) * depth / CAMERA.fx;
+                    let radius = (x - center[0]).hypot(y - center[1]);
+                    let rim = with_mug && (mug.radius..=mug.outer).contains(&radius) && x < center[0] + 0.020;
+                    let noise = (x - 0.42).hypot(y - 0.135) < 0.014;
+                    let d = if rim || noise { depth } else { origin[2] };
+                    data.extend((((d + bias) * 1000.0).round() as u16).to_le_bytes());
+                }
+            }
+            data
+        };
+        let found = track_rim(&make(true), &CAMERA, origin, bias, mug).unwrap();
+        assert!((found.center[0] - center[0]).hypot(found.center[1] - center[1]) < 0.003);
+        assert!(track_rim(&make(false), &CAMERA, origin, bias, mug).is_none());
     }
 
     #[test]

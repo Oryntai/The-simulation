@@ -10,7 +10,7 @@ density_kg_m3 = 0.0
 viscosity_pa_s = 0.0
 wind_m_s = [0.0, 0.0, 0.0]
 
-# Столешница 0.8 × 1.0 × 0.04 м, край у x = 0, верх на z = 0.
+# Столешница шириной 1 м, край у x = 0, верх на z = 0.
 [[environment.collision]]
 shape = { kind = "box", size_m = [0.8, 1.0, 0.04] }
 pose = { position_m = [0.4, 0.0, -0.02] }
@@ -35,4 +35,9 @@ pose = { position_m = [0.4, -0.06, 0.0] }
 name = "кружка"
 file = "mug.toml"
 pose = { position_m = [0.5, 0.15, 0.0], rpy_deg = [0.0, 0.0, 120.0] }
+
+[[sensors]]
+name = "верхняя-камера"
+part = "intel-realsense-d405-depth"
+pose = { position_m = [0.68, 0.04, 0.68], rpy_deg = [180.0, 0.0, 90.0] }
 

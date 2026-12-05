@@ -6,7 +6,7 @@
 """
 import json, math, os
 
-from make_arm import (BOTTLE_PROFILE, LABEL_PROFILE, SHOULDER_PROFILE, LAYOUTS, MUG_FLOOR, MUG_H, MUG_R_IN,
+from make_arm import (BOTTLE_PROFILE, LABEL_PROFILE, SHOULDER_PROFILE, LAYOUTS, MUG_FLOOR, MUG_H, MUG_R_IN, OVERHEAD, PUSH_LAYOUTS,
                       LIMITS, H_YAW, H_SHOULDER, L1, E_ROLL, L2B, TCP, TCP_Z, G, CAM_OPTICAL)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -18,20 +18,27 @@ SUFFIX = "-grip" if GRIP_TEST else ""
 MODE = "хват" if GRIP_TEST else "налив"
 GRAMS = 200.0
 TOLERANCE_ML = 5.0
+DOSE_ML = GRAMS / 0.9982
+CUT_MAX_ML = DOSE_ML - TOLERANCE_ML - 0.05
+CUT_MIN_ML = 1.0
 HORIZON_S = 24.0 if GRIP_TEST else 52.0
 GRASP_Z = 0.11          # центр захвата над столом: середина корпуса бутылки
 OFFSET = 0.008          # при подходе бутылка у подвижной губы, сжатие сдвигает её к неподвижной
-MESSAGE = 262144        # предел сообщения: кадр глубины 203 520 байт и показания
+MESSAGE = 262144 if GRIP_TEST else 524288  # По 203 520 байт на кадр плюс показания.
 FRAME_AGE = 100_000_000  # кадр не старше 100 мс от начала экспозиции и от доставки
 NAMES = ["поворот", "плечо", "локоть", "ротация", "запястье", "вращение"]
 DRIVES = ["поворота", "плеча", "локтя", "ротации", "запястья", "кисти"]
-# Система налива (её строит контроллер по тому, что увидел): начало — ось бутылки на столе, x — подход
-# поперёк линии «бутылка — кружка», y — к кружке, z — высота над столом.
+# Система хвата и постановки по первому наблюдению: начало — ось бутылки на столе,
+# x — подход со стороны основания, y — направление сжатия, z — вверх.
 CARRY = {"approach": [1.0, 0.0, 0.0], "closing": [0.0, 1.0, 0.0]}
 # Взгляд на стол: камера вниз на высоте 48 см. Бок пояса виден благодаря боковому
 # смещению бутылки относительно оптического центра во всех трёх раскладках.
 LOOK = {"p": [0.45 - CAM_OPTICAL[1], 0.0, 0.48 - (TCP_Z - CAM_OPTICAL[2])], "approach": [0.0, 0.0, -1.0],
         "closing": [0.0, 1.0, 0.0], "t": 3.0, "frames": 8}
+
+
+NOMINAL_LAYOUTS = ("", "b", "c")
+SECOND_VIEW = {"p": [0.38, 0.15, 0.39], "approach": LOOK["approach"], "closing": LOOK["closing"]}
 
 
 def program():
@@ -47,7 +54,7 @@ def program():
     high = [pre[0], pre[1], 0.30]
     # После взгляда — через «дом» (0.30, 0, 0.35): напрямую по суставам из позы «камерой вниз» угол губы
     # проходит сквозь горло бутылки (локоть 37° → 136°, запястье 113° → −66°).
-    look = {"look": {**LOOK, "tare_sample": True}}
+    look = {"look": {**LOOK, "tare_sample": True, "retry": SECOND_VIEW}}
     home = {"move": {"p": [0.30, 0.0, 0.35], **CARRY, "t": 2.5, "joint": True}}
     # Три направления тяжести в осях ATI: камера вниз, крен кисти на 70° в «доме»
     # и вертикальная бутылка перед хватом. Разнесённые направления дают две независимые
@@ -72,6 +79,7 @@ def program():
         return pickup + [{"wait": {"t": 6.0}}]
     return [
         *pickup,
+        {"recheck_mug": {"frames": 5}},
         {"pour": {"grams": GRAMS, "head_mm": 10.0, "lead_g": 0.5, "max_s": 25.0}},
         move(above, 3.0, True),
         move(place, 1.5),
@@ -82,7 +90,8 @@ def program():
         move([pre[0], pre[1] - OFFSET, place[2]], 1.5),
         move([high[0], high[1] - OFFSET, high[2]], 1.5),
         {"move": {"p": [0.30, 0.0, 0.35], **CARRY, "t": 2.0, "joint": True}},
-        {"wait": {"t": 0.5}},
+        # После отхода рука уже в верхней позиции, откуда до взгляда достаточно 1 с.
+        {"look": {**LOOK, "t": 1.0, "verify": True, "retry": SECOND_VIEW}},
     ]
 
 
@@ -112,8 +121,9 @@ def config():
         "camera": {"width": 424, "height": 240, "fx": 223.4, "fy": 223.4, "cx": 212.0, "cy": 120.0,
                    "mount": [CAM_OPTICAL[0], CAM_OPTICAL[1], CAM_OPTICAL[2] - TCP_Z], "max_m": 0.8},
         "expect": {"label_z": [z for z, _ in LABEL_PROFILE], "label_radius": LABEL_PROFILE[0][1],
-                   "shoulder": SHOULDER_PROFILE, "mug_top": [0.06, 0.15]},
+                   "shoulder": SHOULDER_PROFILE, "mug_top": [MUG_H - 0.010, MUG_H + 0.013]},
         **({"dump": os.environ["DUMP"]} if os.environ.get("DUMP") else {}),
+        **({} if GRIP_TEST else {"overhead": OVERHEAD}),
         "program": program(),
     }
 
@@ -131,22 +141,27 @@ def control():
     for name, unit in outputs:
         args += [f"$output:{name}", name, unit]
     args.append(json.dumps(config(), ensure_ascii=False, separators=(",", ":")))
+    overhead = ("верхняя-камера/depth", "mm")
+    if not GRIP_TEST:
+        args += [f"$input:{overhead[0]}", *overhead, str(FRAME_AGE), str(FRAME_AGE)]
     q = lambda s: json.dumps(s, ensure_ascii=False)
+    camera_count = 1 if GRIP_TEST else 2
     lines = ["version = 1", "", "[[controller]]", 'name = "компьютер"', 'kind = "external"', "rate_hz = 250",
              'program = "../../target/release/claude-arm-2-controller"',
-             "# Аргументы пишет tools/make_task.py: предел сообщения, сроки, 13 входов, камера, 15 выходов и программа навыков JSON.",
+             f"# Аргументы пишет tools/make_task.py: сроки, 13 скалярных входов, камеры ({camera_count}), 15 выходов и программа JSON.",
              f"args = [{', '.join(q(a) for a in args)}]",
              "input_latency_ns = 1000000", "input_jitter_ns = 200000", "output_latency_ns = 1000000",
              "output_jitter_ns = 200000", "request_hz = 1000", "request_max_age_ns = 20000000", "queue_capacity = 16",
              f"max_message_bytes = {MESSAGE}",
              'source = "Компьютер с Claude по EtherCAT/CAN через USB: задержки 1 ± 0.2 мс — оценка до замера. '
-             'Кадр глубины 424 × 240 × 2 байта идёт в каждом запросе, предел сообщения 256 КиБ."', ""]
+             f'Кадров глубины 424 × 240 × 2 байта: {camera_count}, предел сообщения {MESSAGE // 1024} КиБ."', ""]
     for name, unit in inputs:
         lines += ["[[input]]", 'controller = "компьютер"', f"signal = {q(name)}", f'unit = "{unit}"', 'kind = "scalar"',
                   "max_age_ns = 20000000", 'source = "Опрос по шине 1 кГц, срок пять тактов контроллера."', ""]
-    lines += ["[[input]]", 'controller = "компьютер"', f"signal = {q(camera[0])}", f'unit = "{camera[1]}"', 'kind = "depth_mm16"',
-              f"max_capture_age_ns = {FRAME_AGE}", f"max_delivery_age_ns = {FRAME_AGE}",
-              'source = "Камера глубины D405 по USB: 30 кадров/с, кадр не старше трёх периодов."', ""]
+    for camera_input in ([camera] if GRIP_TEST else [camera, overhead]):
+        lines += ["[[input]]", 'controller = "компьютер"', f"signal = {q(camera_input[0])}", f'unit = "{camera_input[1]}"', 'kind = "depth_mm16"',
+                  f"max_capture_age_ns = {FRAME_AGE}", f"max_delivery_age_ns = {FRAME_AGE}",
+                  'source = "Камера глубины D405 по USB: 30 кадров/с, кадр не старше трёх периодов."', ""]
     for (name, unit), drive in zip(outputs[:6], DRIVES):
         lines += ["[[output]]", f'name = "{name}"', 'controller = "компьютер"', f'target = "рука/{name}"',
                   'target_kind = "drive"', f'unit = "{unit}"', f'ack = "рука/привод-{drive}/accepted_command"',
@@ -167,12 +182,12 @@ def readout(name, unit, formula, ref):
             f'source = {{ kind = "derived", reference = "{ref}" }}', f"formula = {formula}", ""]
 
 
-def profile():
+def profile(suffix=SUFFIX, witness="бутылка/подъём"):
     lines = ["version = 1", f'required_modes = ["{MODE}"]',
              "# Координаты и скорости MuJoCo в журнал раз в 1 мс (DEFECTS.md руки 1, Д8).", "joint_state_hz = 1000",
              "# Ряды истины приводов окнами 1 мс: первое значение, минимум и максимум (DEFECTS.md, Д12).", "truth_hz = 1000", "",
              "# Вода живёт в физике режима: процесс «вода» ведёт объёмы, струю и пролив.", "[mode_physics]",
-             f'"{MODE}" = {{ case = "case{SUFFIX}.toml", witness = "бутылка/подъём", journal_hz = 1000 }}', ""]
+             f'"{MODE}" = {{ case = "case{suffix}.toml", witness = "{witness}", journal_hz = 1000 }}', ""]
     for i, n in enumerate(NAMES):
         lines += readout(f"угол {n}", "rad", f'{{ kind = "position", index = {i} }}', "Истинная координата сустава из MuJoCo.")
     lines += readout("губа", "m", '{ kind = "position", index = 6 }', "Истинный ход подвижной губы.")
@@ -250,8 +265,16 @@ def materials():
     return "\n".join(lines)
 
 
-def case():
+def case(layout=""):
     horizon = int(HORIZON_S * 1e9)
+    refuse = layout in ("unreachable", "cut")
+    goal = []
+    if layout == "cut":
+        center = (CUT_MAX_ML + CUT_MIN_ML) / 2
+        tolerance = (CUT_MAX_ML - CUT_MIN_ML) / 2
+        goal.append(f'goal = {{ vessel = "кружка", ml = {center:.4f}, tolerance_ml = {tolerance:.4f}, at_ns = {horizon - 1_000_000_000} }}')
+    elif not GRIP_TEST and not refuse:
+        goal.append(f'goal = {{ vessel = "кружка", ml = {DOSE_ML:.3f}, tolerance_ml = {TOLERANCE_ML}, at_ns = {horizon - 1_000_000_000} }}')
     bottle = {"body": "бутылка/корпус", "bottom_m": [0.0, 0.0, 0.001], "axis": [0.0, 0.0, 1.0], "profile_m": BOTTLE_PROFILE,
               "initial_ml": 1000.0, "rigid_initial": True}
     mug = {"body": "кружка/корпус", "bottom_m": [0.0, 0.0, MUG_FLOOR], "axis": [0.0, 0.0, 1.0],
@@ -265,7 +288,7 @@ def case():
         f"gravity_m_s2 = [0.0, 0.0, {-G}]",
         'source = "Квазистатическая жидкость (crates/sim-cli/src/tasks/processes/models/liquid.rs): плоская поверхность по эффективной тяжести, '
         'Торричелли через срез горла, баллистическая струя, эффект чайника. Волны, брызги, капли на стенках и инерция перетекающей воды не посчитаны."',
-        *([] if GRIP_TEST else [f'goal = {{ vessel = "кружка", ml = {GRAMS / 0.9982:.3f}, tolerance_ml = {TOLERANCE_ML}, at_ns = {horizon - 1_000_000_000} }}']), "",
+        *goal, "",
         '[models."вода".fluid]',
         'density_kg_m3 = { value = 998.2, source = { datasheet = "Вода при 20 °C, справочная плотность." } }',
         'discharge = { value = 0.6, source = { estimate = "Коэффициент расхода острой кромки около 0.6–0.62; кромка горла ПЭТ не замерена." } }',
@@ -285,27 +308,48 @@ def case():
         "[contacts.assignments]", *[f'"{g}" = "{m}"' for g, m in assignments()], "",
         "# Калибровки всех пар, которые MuJoCo может столкнуть (пример contact_candidates): импеданс — оценка.",
         *calibrations(),
+        *(standing_witness() if refuse else [
         "# Свидетель режима: бутылка поднята над столом.",
         "[[criteria]]", 'name = "бутылка/подъём"', 'unit = "m"', "series = { position = 9 }", 'statistic = "maximum"',
         'tolerance = { value = 0.001, source = { estimate = "Проектный допуск численного опыта." } }',
         'remainder = [{ value = 0.0, source = { estimate = "Остаток за пределами двух наблюдаемых разностей не оценён." } }, '
         '{ value = 0.0, source = { estimate = "Остаток проверки решателя не оценён." } }, '
         '{ value = 0.0, source = { estimate = "Разброс материалов требует стенда." } }]',
-        'lower = { value = 0.05, source = { estimate = "Бутылка поднята для налива." } }', ""])
+        'lower = { value = 0.05, source = { estimate = "Бутылка поднята для налива." } }', ""]),
+    ])
+
+
+def standing_witness():
+    return [
+        "[[criteria]]", 'name = "бутылка/на столе"', 'unit = "m"', "series = { position = 9 }",
+        'statistic = "end"',
+        'tolerance = { value = 0.001, source = { estimate = "Допуск численного опыта." } }',
+        'remainder = [{ value = 0.0, source = { estimate = "Разброс свойств требует стенда." } }, '
+        '{ value = 0.0, source = { estimate = "Остаток проверки решателя не оценён." } }, '
+        '{ value = 0.0, source = { estimate = "Разброс свойств требует стенда." } }]',
+        'lower = { value = -0.002, source = { estimate = "Дно на столешнице." } }',
+        'upper = { value = 0.004, source = { estimate = "Дно на столешнице." } }', "",
+    ]
 
 
 def acceptance(layout=""):
     """Приёмка на раскладку стола: программа одна, где кружка — знает только приёмка."""
     _, MUG_AT, _ = LAYOUTS[layout]
+    refuse = layout in ("unreachable", "cut")
+    suffix = f"-{layout}" if refuse else SUFFIX
+    displacement = 0.19 if layout in PUSH_LAYOUTS else 0.0
     horizon = int(HORIZON_S * 1e9)
     src = lambda ref: f'source = {{ kind = "estimate", reference = "{ref}" }}'
     common = [
         ('{ kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, '
          + src("Ни капли мимо: пролито меньше одной капли, 0.05 мл.") + " }"),
-        ('{ kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, '
-         + src("Кружку не переливать: не больше 200 + 5 мл.") + " }"),
-        *([] if GRIP_TEST else [('{ kind = "forbidden", signal = { name = "вода/цель", unit = "1" }, '
-         + src(f"К концу прогона в кружке 200 ± {TOLERANCE_ML:g} мл: процесс «вода» поднимает событие, если нет.") + " }")]),
+        ('{ kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = '
+         + ("0.0" if layout == "unreachable" else f"{CUT_MAX_ML:.3f}" if layout == "cut" else "205.0") + ', '
+         + src({"unreachable": "При отказе до хвата вода остаётся в бутылке.",
+                "cut": "Аварийная отсечка до номинальной дозы."}.get(layout, "Кружку не переливать: не больше 200 + 5 мл.")) + " }"),
+        *([] if GRIP_TEST or layout == "unreachable" else [('{ kind = "forbidden", signal = { name = "вода/цель", unit = "1" }, '
+         + src("Вода пошла в кружку, и отсечка остановила поток до полной дозы." if layout == "cut" else
+               f"К концу прогона в кружке 200 ± {TOLERANCE_ML:g} мл: процесс «вода» поднимает событие, если нет.") + " }")]),
         ('{ kind = "range", signal = { name = "вода/поток", unit = "ml/s" }, min = 0.0, max = 1000.0, '
          + src("Расход из бутылки — для отчёта; предел заведомо широкий.") + " }"),
         ('{ kind = "range", signal = { name = "горло z", unit = "m" }, min = -0.01, max = 1.0, '
@@ -318,8 +362,8 @@ def acceptance(layout=""):
          + src("Бутылка над столом; где она встала в конце — по последнему значению.") + " }"),
         ('{ kind = "range", signal = { name = "бутылка y", unit = "m" }, min = -0.5, max = 0.5, '
          + src("Бутылка над столом; где она встала в конце — по последнему значению.") + " }"),
-        ('{ kind = "range", signal = { name = "кружка x", unit = "m" }, min = ' + f"{MUG_AT[0] - 0.003}, max = {MUG_AT[0] + 0.003}, "
-         + src("Кружку не сдвинули больше чем на 3 мм.") + " }"),
+        ('{ kind = "range", signal = { name = "кружка x", unit = "m" }, min = ' + f"{MUG_AT[0] - 0.003}, max = {MUG_AT[0] + 0.003 + displacement}, "
+         + src("Есть место для заданного сдвига кружки." if displacement else "Кружку не сдвинули больше чем на 3 мм.") + " }"),
         ('{ kind = "range", signal = { name = "кружка y", unit = "m" }, min = ' + f"{MUG_AT[1] - 0.003}, max = {MUG_AT[1] + 0.003}, "
          + src("Кружку не сдвинули больше чем на 3 мм.") + " }"),
         ('{ kind = "range", signal = { name = "кружка z", unit = "m" }, min = -0.002, max = 0.003, '
@@ -328,12 +372,29 @@ def acceptance(layout=""):
     for drive in DRIVES[:3]:
         common.append('{ kind = "range", signal = { name = "рука/привод-' + drive + '/winding_c", unit = "degC" }, min = 0.0, max = 100.0, '
                       + src("Обмотка maxon ниже 100 °C при пределе 125 °C (каталог).") + " }")
-    lines = ["version = 1", f'control = "control{SUFFIX}.toml"', f'profile = "profile{SUFFIX}.toml"', "", "[[modes]]", f'id = "{MODE}"',
+    lines = ["version = 1", f'control = "control{SUFFIX}.toml"', f'profile = "profile{suffix}.toml"', "", "[[modes]]", f'id = "{MODE}"',
              f"horizon_ns = {horizon}", "before_ns = 100000000", "after_ns = 300000000", "max_gap_ns = 2000000",
              'source = { kind = "derived", reference = "Взять литровую бутылку воды, взвесить в руке, налить 200 мл в кружку, вернуть бутылку на место." }',
              "# Толчок по плечу в конце: рука после работы держит позу.", 'excitation = "толчок"',
              f'stimuli = [{{ id = "толчок", signal = {{ name = "рука/толчок-плеча", unit = "N*m" }}, at_ns = {horizon - 400_000_000}, value = 1.0, '
              'comparison_value = 0.0, source = { kind = "estimate", reference = "Касание рукой человека." } }]', ""]
+    if layout in PUSH_LAYOUTS:
+        at, duration, force = ((16_400_000_000, 150_000_000, 3.0) if layout == "shift"
+                               else (25_000_000_000, 210_000_000, 3.3))
+        # Толчок по x превышает трение покоя. В потоке кружка тяжелее, поэтому
+        # более долгий толчок даёт время увидеть её движение до ухода края.
+        push = [
+            f'{{ id = "{id}", signal = {{ name = "кружка/сдвиг", unit = "N" }}, at_ns = {ns}, value = {force}, '
+            'source = { kind = "estimate", reference = "Горизонтальный толчок по кружке и отпускание." } }'
+            for id, ns, force in (("сдвиг", at, force), ("отпустить", at + duration, 0.0))
+        ]
+        stimulus = next(i for i, line in enumerate(lines) if line.startswith("stimuli ="))
+        lines[stimulus] = lines[stimulus][:-1] + ", " + ", ".join(push) + "]"
+    if layout == "unreachable":
+        common += ['{ kind = "range", signal = { name = "бутылка ось z", unit = "m" }, min = 0.99, max = 1.01, '
+                   + src("Бутылка должна остаться вертикальной.") + " }",
+                   '{ kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, max = 0.004, '
+                   + src("Бутылка остаётся на столе весь опыт.") + " }"]
     for n in NAMES:
         lo, hi = (math.radians(v) for v in LIMITS[n])
         limits = [f'{{ kind = "range", signal = {{ name = "угол {n}", unit = "rad" }}, min = {lo}, max = {hi}, '
@@ -347,8 +408,12 @@ def acceptance(layout=""):
 
 def main():
     files = {f"control{SUFFIX}.toml": control(), f"profile{SUFFIX}.toml": profile(), f"case{SUFFIX}.toml": case(),
-             **{f"acceptance{SUFFIX}{'-' + k if k else ''}.toml": acceptance(k) for k in LAYOUTS},
+             **{f"acceptance{SUFFIX}{'-' + k if k else ''}.toml": acceptance(k) for k in (NOMINAL_LAYOUTS if GRIP_TEST else LAYOUTS)},
              "contact-materials.toml": materials()}
+    if not GRIP_TEST:
+        for layout in ("unreachable", "cut"):
+            files[f"profile-{layout}.toml"] = profile(f"-{layout}", "бутылка/на столе")
+            files[f"case-{layout}.toml"] = case(layout)
     for name, text in files.items():
         open(os.path.join(ROOT, name), "w").write(text)
     print(f"записано: {', '.join(files)}; горизонт {HORIZON_S} с")

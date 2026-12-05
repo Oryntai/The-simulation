@@ -1,9 +1,93 @@
 //! Статические весы ATI. Все векторы тарировки заданы в осях датчика.
 
 use crate::geometry::{V3, add, cross, dot, norm, scale, sub};
-use crate::G;
+use crate::{DT, FILTER_S, FLOW_ACCEL, G, TILT_ACCEL};
+use std::collections::VecDeque;
 
 const FORCE_STEP: f64 = 0.02;
+
+// Половина шага ATI — оценка σ из каталога модели; размах кванта учитываем отдельно.
+const FORCE_NOISE: f64 = 0.01;
+const COMPARISON_S: f64 = 1.5;
+const RATE_FILTER_S: f64 = 0.12;
+// Время успокоения весов при движении кисти задаёт окно. Нечётная длина для медианы.
+const JUMP_SAMPLES: usize = (FILTER_S / DT) as usize | 1;
+
+#[derive(Default)]
+pub struct FlowGuard {
+    previous: Option<f64>,
+    raw_window: VecDeque<f64>,
+    mean: Option<f64>,
+    flow_since: Option<f64>,
+    missing_since: Option<f64>,
+    window: Option<(f64, f64)>,
+    loss: [f64; 2],
+}
+
+impl FlowGuard {
+    pub fn sample(
+        &mut self, t: f64, raw: Option<f64>, rate: Option<[f64; 2]>, held: f64, speed: f64, dt: f64,
+    ) -> Option<String> {
+        let Some(mass) = raw.filter(|m| m.is_finite()) else {
+            let since = *self.missing_since.get_or_insert(t);
+            return (t - since >= 0.020).then(|| "нет свежего сигнала ATI".into());
+        };
+        self.missing_since = None;
+        // Шесть σ двух отсчётов ATI и полный шаг квантования.
+        let noise = (6.0 * 2.0_f64.sqrt() * FORCE_NOISE + FORCE_STEP) / G;
+        let previous = self.previous.replace(mass);
+        let Some([low, high]) = rate else {
+            // На пуске два соседних отсчёта могут оказаться по разные стороны выбора люфта.
+            // Берём полный размах инерционной силы ±m·r·α.
+            let range = 2.0 * held * 0.16 * (TILT_ACCEL + speed * speed) / G;
+            return previous.map(|m| mass - m).filter(|jump| jump.abs() > noise + range)
+                .map(|jump| format!("скачок массы ATI при пуске {:.1} г", jump * 1000.0));
+        };
+        let dynamic = held * 0.16 * (FLOW_ACCEL + speed * speed) / G;
+        self.raw_window.push_back(mass);
+        if self.raw_window.len() > 2 * JUMP_SAMPLES {
+            self.raw_window.pop_front();
+        }
+        if self.raw_window.len() == 2 * JUMP_SAMPLES {
+            // Две медианы берутся из сырых отсчётов, отдельно от оценки налитого.
+            // Удар по передаче даёт короткий выброс силы; ступень сохраняется в следующем окне.
+            let median = |start: usize| {
+                let mut values: [f64; JUMP_SAMPLES] = std::array::from_fn(|i| self.raw_window[start + i]);
+                values.sort_unstable_by(f64::total_cmp);
+                values[JUMP_SAMPLES / 2]
+            };
+            let jump = median(JUMP_SAMPLES) - median(0);
+            let limit = noise + 2.0 * dynamic + high * dt * JUMP_SAMPLES as f64;
+            if jump.abs() > limit {
+                return Some(format!("скачок массы ATI {:.1} г, предел {:.1} г за {:.0} мс",
+                    jump * 1000.0, limit * 1000.0, dt * JUMP_SAMPLES as f64 * 1000.0));
+            }
+        }
+        let mean = self.mean.get_or_insert(mass);
+        *mean += (mass - *mean) * dt / (RATE_FILTER_S + dt);
+        let flow_since = *self.flow_since.get_or_insert(t);
+        // После старта отсчёт массы ещё несёт инерцию наклона. Базу окна
+        // берём после трёх постоянных фильтра, когда вклад первого отсчёта ниже 5 %.
+        if t - flow_since < 3.0 * RATE_FILTER_S {
+            return None;
+        }
+        let (since, start) = *self.window.get_or_insert((t, *mean));
+        self.loss[0] += low * dt;
+        self.loss[1] += high * dt;
+        if t - since < COMPARISON_S {
+            return None;
+        }
+        let measured = start - *mean;
+        let expected = self.loss;
+        self.window = Some((t, *mean));
+        self.loss = [0.0; 2];
+        // Два конца окна, запас на подвижность тары и задержку сглаживания.
+        let tolerance = 2.0 * (noise + dynamic) + RATE_FILTER_S * high;
+        (measured < expected[0] - tolerance || measured > expected[1] + tolerance).then(|| format!(
+            "расход ATI не согласуется с моделью: {:.1} г за окно, расчёт {:.1}–{:.1} г, запас {:.1} г",
+            measured * 1000.0, expected[0] * 1000.0, expected[1] * 1000.0, tolerance * 1000.0))
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Wrench {
@@ -149,6 +233,51 @@ impl Tare {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn скачок_массы_и_потеря_сигнала_ати() {
+        let mut guard = FlowGuard::default();
+        let rate = Some([0.02, 0.04]);
+        for i in 0..2 * JUMP_SAMPLES + 4 {
+            // Один выброс от передачи не меняет физический вес груза.
+            let mass = if (JUMP_SAMPLES..JUMP_SAMPLES + 18).contains(&i) { 0.94 } else { 1.0 };
+            assert!(guard.sample(i as f64 * DT, Some(mass), rate, 1.0, 0.02, DT).is_none());
+        }
+        let start = 2 * JUMP_SAMPLES + 4;
+        let alarm = (start..start + JUMP_SAMPLES).find_map(|i|
+            guard.sample(i as f64 * DT, Some(0.90), rate, 1.0, 0.02, DT));
+        assert!(alarm.unwrap().contains("скачок"));
+        assert!(guard.sample(1.00, None, rate, 1.0, 0.004, DT).is_none());
+        assert!(guard.sample(1.03, None, rate, 1.0, 0.004, DT).unwrap().contains("свежего"));
+    }
+
+    #[test]
+    fn переход_к_потоку_не_задаёт_базу_расхода() {
+        let mut guard = FlowGuard::default();
+        for i in 0..600 {
+            let t = f64::from(i) * DT;
+            let transient = if i == 0 { -0.100 } else { 0.0 };
+            let mass = 1.0 - 0.030 * t + transient;
+            assert!(guard.sample(t, Some(mass), Some([0.026, 0.034]), 1.0, 0.04, DT).is_none());
+        }
+    }
+
+    #[test]
+    fn устойчивое_расхождение_потери_массы_с_расходом() {
+        for loss in [0.0, 0.030, 0.100] {
+            let mut guard = FlowGuard::default();
+            let alarm = (0..500).find_map(|i| {
+                let t = f64::from(i) * 0.004;
+                let noise = if i % 2 == 0 { 0.002 } else { -0.002 };
+                guard.sample(t, Some(1.0 - loss * t + noise), Some([0.026, 0.034]), 1.0, 0.04, 0.004)
+            });
+            if loss == 0.030 {
+                assert!(alarm.is_none());
+            } else {
+                assert!(alarm.unwrap().contains("расход ATI"));
+            }
+        }
+    }
 
     #[test]
     fn fits_tool_with_quantized_noisy_wrench() {

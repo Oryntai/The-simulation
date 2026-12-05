@@ -7,7 +7,8 @@ import json, math, os, re, sys
 
 from make_arm import LAYOUTS
 
-BOTTLE_AT, MUG_AT, _ = LAYOUTS[os.environ.get("LAYOUT", "")]
+LAYOUT = os.environ.get("LAYOUT", "")
+BOTTLE_AT, MUG_AT, _ = LAYOUTS["" if LAYOUT == "a" else LAYOUT]
 
 
 def main():
@@ -33,8 +34,9 @@ def main():
     metrics = {m["signal"]["name"]: m for m in case.get("metrics") or []}
     last = lambda n: metrics[n]["last"] if n in metrics else None
     # Что увидела камера — из журнала контроллера (строка «вижу:»): приёмка судит только истину.
-    if len(sys.argv) > 2:
-        seen = [l for l in open(sys.argv[2]) if "вижу:" in l]
+    log = open(sys.argv[2], encoding="utf-8").read().splitlines() if len(sys.argv) > 2 else []
+    if log:
+        seen = [line for line in log if "вижу:" in line]
         for line in seen[:1]:
             nums = [float(v) for v in re.findall(r"\((-?[\d.]+), (-?[\d.]+)\)", line) for v in v]
             for (what, truth), (sx, sy) in zip((("бутылка", BOTTLE_AT), ("кружка", MUG_AT)), (nums[0:2], nums[2:4])):
@@ -59,9 +61,13 @@ def main():
         print(f"кружка сдвинута на {math.hypot(mx - MUG_AT[0], my - MUG_AT[1]) * 1000:.2f} мм")
     for name, bounds in (case.get("process_metrics") or {}).items():
         print(f"свидетель «{name}»: {bounds}")
-    if len(sys.argv) > 2:
+    actions = [line for line in log if line.startswith("контроллер")]
+    if actions:
+        print("время последней записи контроллера:", actions[-1].split()[1], "с")
         print("--- контроллер:")
-        print("".join(l for l in open(sys.argv[2]) if l.startswith("контроллер"))[-3000:])
+        key = ("второй взгляд", "повторный взгляд", "другой подход", "отказ ", "аварийная отсечка", "постановка ")
+        tail = set(actions[-12:])
+        print("\n".join(line for line in actions if line in tail or any(event in line for event in key)))
 
 
 if __name__ == "__main__":
