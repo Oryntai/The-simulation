@@ -660,4 +660,50 @@ fn binary_outputs_json_for_csv_and_rejects_missing_inputs() {
         .unwrap();
     assert!(!failed.status.success());
     assert!(failed.stdout.is_empty());
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices/stage7/acceptance");
+    let mut settings: toml::Value = toml::from_str(include_str!(
+        "../../../devices/stage7/acceptance/profile.toml"
+    ))
+    .unwrap();
+    let simulation = settings["simulation"].as_table_mut().unwrap();
+    for (field, path) in [("world", "world.toml"), ("catalog", "catalog")] {
+        simulation.insert(field.into(), fixtures.join(path).to_str().unwrap().into());
+    }
+    simulation.get_mut("curves").unwrap()[0]
+        .as_table_mut()
+        .unwrap()
+        .insert("uncertainty".into(), 0.000001_f64.into());
+    let limits: toml::Value = toml::from_str(
+        r#"
+        limits = [
+            { model = "каретка", recorded = "ход-а", max_abs = 0.000004 },
+            { model = "блок", recorded = "ход-б", max_abs = 0.000004 }
+        ]
+    "#,
+    )
+    .unwrap();
+    simulation.insert("acceptance".into(), limits["limits"].clone());
+    std::fs::write(&profile, toml::to_string(&settings).unwrap()).unwrap();
+    let csv = include_str!("../../../devices/stage7/acceptance/capture.csv");
+    let control = dir.0.join("контроль.csv");
+    std::fs::write(&control, csv.replace("0.000023,1", "0.000029,1")).unwrap();
+    let output = Process::new(binary)
+        .arg("run")
+        .args([&profile, &fixtures.join("capture.csv")])
+        .arg("--validation")
+        .arg(&control)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let acceptance = &report["acceptance"];
+    assert_eq!(acceptance["separate_capture"], true);
+    assert_eq!(acceptance["attested"], false);
+    assert_eq!(acceptance["after"]["models"]["каретка"], "rejected");
+    assert_eq!(acceptance["after"]["models"]["блок"], "not_analyzed");
 }

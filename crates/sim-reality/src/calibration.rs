@@ -159,6 +159,17 @@ impl Calibration {
         world: &mut CompiledWorld,
         target: Target,
     ) -> Result<(), String> {
+        self.apply_with_catalog(build, world, target, None)
+    }
+
+    /// Для смещения датчика каталог подтверждает физическую величину поля bias.
+    pub fn apply_with_catalog(
+        &self,
+        build: &BuildId,
+        world: &mut CompiledWorld,
+        target: Target,
+        catalog: Option<&sim_sense::SensorCatalog>,
+    ) -> Result<(), String> {
         let measured = self.parameters(build, &self.model)?;
         let lookup = |parameter, unit| {
             measured
@@ -212,6 +223,24 @@ impl Calibration {
             Target::SensorDelay => {
                 patch.insert("latency_s", lookup(Delay, "s")?);
             }
+            Target::SensorBias => {
+                let sensor = world
+                    .sensors
+                    .iter()
+                    .find(|s| s.name == self.model)
+                    .ok_or("нет целевого датчика смещения")?;
+                let spec = catalog
+                    .and_then(|c| c.get(&sensor.part))
+                    .ok_or("для смещения нужен паспорт целевого датчика")?;
+                let unit = match spec.kind {
+                    sim_sense::SensorKind::Force => "N",
+                    sim_sense::SensorKind::Torque => "N*m",
+                    _ => {
+                        return Err("установка смещения поддерживает датчики силы и момента".into());
+                    }
+                };
+                patch.insert("bias", lookup(Bias, unit)?);
+            }
             Target::CameraOptics => {
                 for (parameter, field, unit) in [
                     (Fx, "fx", "px"),
@@ -234,7 +263,7 @@ impl Calibration {
                 .iter_mut()
                 .find(|d| d.name == self.model)
                 .map(|d| &mut d.params),
-            Target::CameraOptics | Target::SensorDelay => world
+            Target::CameraOptics | Target::SensorDelay | Target::SensorBias => world
                 .sensors
                 .iter_mut()
                 .find(|s| s.name == self.model)
@@ -263,6 +292,7 @@ pub enum Target {
     DriveCoupling,
     DriveDelay,
     SensorDelay,
+    SensorBias,
     CameraOptics,
 }
 
@@ -281,6 +311,7 @@ impl Target {
                     Self::DriveDelay | Self::SensorDelay,
                     crate::ExperimentKind::Delay { .. }
                 )
+                | (Self::SensorBias, crate::ExperimentKind::SensorOffset { .. })
                 | (Self::CameraOptics, crate::ExperimentKind::Camera { .. })
         )
     }

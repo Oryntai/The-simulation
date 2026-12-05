@@ -22,6 +22,7 @@ pub enum Parameter {
     Inertia,
     Backlash,
     Stiffness,
+    Bias,
     Delay,
     Fx,
     Fy,
@@ -36,6 +37,7 @@ pub enum Parameter {
 
 const DYNAMICS: [Parameter; 3] = [Parameter::Coulomb, Parameter::Viscous, Parameter::Inertia];
 const COUPLING: [Parameter; 2] = [Parameter::Backlash, Parameter::Stiffness];
+const OFFSET: [Parameter; 1] = [Parameter::Bias];
 const TIMING: [Parameter; 1] = [Parameter::Delay];
 const OPTICS: [Parameter; 9] = [
     Parameter::Fx,
@@ -94,6 +96,13 @@ pub enum ExperimentKind {
         /// Гарантирует нагруженную сторону. Берётся из калибровки стенда.
         min_abs_effort: f64,
     },
+    SensorOffset {
+        axis: Axis,
+        reading: String,
+        reference: String,
+        /// СКО разности показания и независимого эталона.
+        sigma_effort: f64,
+    },
     Delay {
         sent: String,
         received: String,
@@ -120,6 +129,7 @@ impl ExperimentKind {
         match self {
             Self::Dynamics { .. } => &DYNAMICS,
             Self::Coupling { .. } => &COUPLING,
+            Self::SensorOffset { .. } => &OFFSET,
             Self::Delay { .. } => &TIMING,
             Self::Camera { .. } => &OPTICS,
         }
@@ -493,6 +503,28 @@ pub fn identify(capture: &Capture, experiment: &Experiment) -> Result<Identifica
                     (Parameter::Backlash, q, Twice),
                     (Parameter::Stiffness, axis.stiffness_unit(), Reciprocal),
                 ],
+            )
+        }
+        ExperimentKind::SensorOffset {
+            axis,
+            reading,
+            reference,
+            sigma_effort,
+        } => {
+            if !positive(*sigma_effort) || reading == reference {
+                return Err("нужны положительное СКО и отдельный канал эталона".into());
+            }
+            let unit = axis.units()[3];
+            let (rows, missing) = synchronized(capture, [(reading, unit), (reference, unit)])?;
+            let design = rows
+                .iter()
+                .map(|&[reading, reference]| ([1.0], reading - reference))
+                .collect::<Vec<_>>();
+            (
+                fit_rows(&design, *sigma_effort, criteria)?,
+                design.len(),
+                missing,
+                vec![(Parameter::Bias, unit, Identity(Any))],
             )
         }
         ExperimentKind::Delay {

@@ -8,7 +8,7 @@ use sim_runtime::{LogEntry, LogKind, Runtime, Status};
 use sim_signal::{ChannelId, Command, Time};
 use sim_world::CompiledWorld;
 
-use crate::Capture;
+use crate::{Capture, Origin};
 
 pub struct ReplayRuntime {
     runtime: Runtime,
@@ -119,7 +119,7 @@ pub struct AlignedPoint {
     pub simulated: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Gap {
     pub compared: usize,
     pub bias: f64,
@@ -134,6 +134,7 @@ pub struct CurveReport {
     pub recorded: String,
     pub simulated: String,
     pub unit: String,
+    pub uncertainty: Option<f64>,
     pub state: &'static str,
     pub reason: Option<&'static str>,
     pub gap: Option<Gap>,
@@ -143,6 +144,8 @@ pub struct CurveReport {
 #[derive(Debug, Serialize)]
 pub struct ReplayReport {
     pub journal: String,
+    pub capture_fingerprint: String,
+    pub capture_origin: Origin,
     pub physics_steps: u64,
     pub unmapped_commands: Vec<String>,
     pub limitations: BTreeMap<String, Vec<String>>,
@@ -360,6 +363,7 @@ pub fn replay(
             recorded: curve.recorded.clone(),
             simulated: curve.simulated.clone(),
             unit,
+            uncertainty: curve.uncertainty,
             state,
             reason,
             gap,
@@ -379,6 +383,8 @@ pub fn replay(
     }
     Ok(ReplayReport {
         journal: format!("{:016x}", log.fingerprint()),
+        capture_fingerprint: format!("{:016x}", capture.fingerprint()),
+        capture_origin: capture.origin(),
         physics_steps: log.end().steps,
         curves: reports,
         unmapped_commands,

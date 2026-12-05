@@ -1,0 +1,25 @@
+format = 3
+name = "Статический стенд"
+seed = 43019
+physics_hz = 1000
+gravity_m_s2 = [0, 0, -9.80665]
+
+[environment]
+density_kg_m3 = 0
+viscosity_pa_s = 0
+wind_m_s = [0, 0, 0]
+
+[[devices]]
+name = "груз"
+file = "load.toml"
+
+[[sensors]]
+name = "сила"
+part = "ati-mini40-si-40-2-force"
+link = "груз/груз"
+
+[[sensors]]
+name = "момент"
+part = "ati-mini40-si-40-2-torque"
+link = "груз/груз"
+pose = { position_m = [0.1, 0, 0] }

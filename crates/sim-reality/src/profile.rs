@@ -6,9 +6,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BuildId, Calibration, Capture, Channel, CurveBinding, Experiment, ExperimentKind,
-    Identification, InputBinding, MeasuredCapture, Origin, Receipt, ReplayReport, ReplayRuntime,
-    Target, identify, replay,
+    AcceptanceLimit, AcceptanceReport, BuildId, Calibration, Capture, Channel, CurveBinding,
+    Experiment, ExperimentKind, Identification, InputBinding, MeasuredCapture, Origin, Receipt,
+    ReplayReport, ReplayRuntime, Target, acceptance, identify, replay,
 };
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +33,14 @@ pub struct Simulation {
     pub curves: Vec<CurveBinding>,
     #[serde(default)]
     pub apply: Vec<Installation>,
+    #[serde(default)]
+    pub acceptance: Vec<AcceptanceLimit>,
+    pub validation_channels: Option<Vec<Channel>>,
+}
+
+pub struct Validation<'a> {
+    pub csv: &'a str,
+    pub receipt: Option<&'a Receipt>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +69,8 @@ pub struct Report {
     pub identifications: Vec<Identification>,
     pub calibrations: Vec<Calibration>,
     pub replay: Option<ReplayReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<AcceptanceReport>,
 }
 
 pub fn analyze(
@@ -68,6 +78,16 @@ pub fn analyze(
     root: &Path,
     csv: &str,
     receipt: Option<&Receipt>,
+) -> Result<Report, String> {
+    analyze_with_validation(profile, root, csv, receipt, None)
+}
+
+pub fn analyze_with_validation(
+    profile: &Profile,
+    root: &Path,
+    csv: &str,
+    receipt: Option<&Receipt>,
+    validation: Option<Validation<'_>>,
 ) -> Result<Report, String> {
     let capture = Capture::parse(csv, &profile.channels)?;
     if capture.build() != &profile.build {
@@ -90,6 +110,11 @@ pub fn analyze(
     let attested = receipt
         .map(|r| MeasuredCapture::verify(&capture, &profile.build, r))
         .transpose()?;
+    let validation_attested = validation.as_ref().is_some_and(|v| v.receipt.is_some());
+    let validation_capture = validation
+        .map(|v| parse_validation(profile, &capture, receipt, v))
+        .transpose()?;
+    let comparison_capture = validation_capture.as_ref().unwrap_or(&capture);
     let mut identifications = Vec::new();
     let mut calibrations = BTreeMap::new();
     for (index, experiment) in profile.experiments.iter().enumerate() {
@@ -114,7 +139,7 @@ pub fn analyze(
         }
         identifications.push(result);
     }
-    let replay = profile
+    let (replay, acceptance) = profile
         .simulation
         .as_ref()
         .map(|sim| {
@@ -129,6 +154,28 @@ pub fn analyze(
             for entry in actual {
                 check_model(entry)?;
             }
+            for curve in &sim.curves {
+                check_model(&curve.model)?;
+            }
+            let catalog = sim.catalog.as_ref().map(|p| root.join(p));
+            let sensor_catalog = if sim
+                .apply
+                .iter()
+                .any(|item| item.target == Target::SensorBias)
+            {
+                let catalog = catalog
+                    .as_ref()
+                    .ok_or("для смещения датчика нужен каталог")?;
+                Some(sim_sense::SensorCatalog::load(catalog.join("sensors"))?)
+            } else {
+                None
+            };
+            let run = |world| {
+                let runtime = ReplayRuntime::load(world, catalog.as_deref())?;
+                replay(comparison_capture, runtime, &sim.inputs, &sim.curves)
+            };
+            let indices = acceptance::bind(&sim.acceptance, &sim.curves)?;
+            let baseline = (!indices.is_empty() && !sim.apply.is_empty()).then(|| world.clone());
             let mut installations = BTreeSet::new();
             for item in &sim.apply {
                 let matches: Vec<_> = profile
@@ -144,21 +191,52 @@ pub fn analyze(
                     ));
                 };
                 let calibration = calibrations.get(index).ok_or_else(|| {
-                    format!("для установки «{}» нужен заверенный замер", item.model)
+                    if attested.is_some() {
+                        format!(
+                            "в опыте для установки «{}» нет определённых параметров",
+                            item.model
+                        )
+                    } else {
+                        format!("для установки «{}» нужен заверенный замер", item.model)
+                    }
                 })?;
                 if !installations.insert((&item.model, item.target)) {
                     return Err(format!("повторная установка замера «{}»", item.model));
                 }
-                calibration.apply(&profile.build, &mut world, item.target)?;
+                calibration.apply_with_catalog(
+                    &profile.build,
+                    &mut world,
+                    item.target,
+                    sensor_catalog.as_ref(),
+                )?;
             }
-            for curve in &sim.curves {
-                check_model(&curve.model)?;
-            }
-            let catalog = sim.catalog.as_ref().map(|p| root.join(p));
-            let runtime = ReplayRuntime::load(world, catalog.as_deref())?;
-            replay(&capture, runtime, &sim.inputs, &sim.curves)
+            let result = run(world)?;
+            let acceptance = if indices.is_empty() {
+                None
+            } else {
+                let evaluate = |replay| {
+                    acceptance::evaluate(replay, &profile.models, &sim.acceptance, &indices)
+                };
+                let before = baseline.map(run).transpose()?;
+                Some(AcceptanceReport {
+                    log_fingerprint: format!("{:016x}", comparison_capture.fingerprint()),
+                    origin: comparison_capture.origin(),
+                    attested: if validation_capture.is_some() {
+                        validation_attested
+                    } else {
+                        attested.is_some()
+                    },
+                    separate_capture: validation_capture.is_some(),
+                    before: before.as_ref().map(evaluate),
+                    after: evaluate(&result),
+                })
+            };
+            Ok::<_, String>((result, acceptance))
         })
-        .transpose()?;
+        .transpose()?
+        .map_or((None, None), |(replay, acceptance)| {
+            (Some(replay), acceptance)
+        });
     let models = profile
         .models
         .iter()
@@ -200,7 +278,19 @@ pub fn analyze(
             )
         })
         .collect();
-    let physical_check = if attested.is_none() {
+    let physical_check = if validation_capture.is_some() {
+        if validation_attested
+            && replay
+                .as_ref()
+                .is_some_and(|r| r.curves.iter().any(|c| c.gap.is_some()))
+        {
+            "сравнение по отдельному заверенному контрольному журналу"
+        } else if validation_attested {
+            "контрольный журнал без пригодного сравнения с симуляцией"
+        } else {
+            "сравнение по контрольному журналу без заверенного происхождения"
+        }
+    } else if attested.is_none() {
         "не проверено на реальном устройстве"
     } else if replay
         .as_ref()
@@ -228,5 +318,35 @@ pub fn analyze(
         identifications,
         calibrations: calibrations.into_values().collect(),
         replay,
+        acceptance,
     })
+}
+
+fn parse_validation(
+    profile: &Profile,
+    capture: &Capture,
+    receipt: Option<&Receipt>,
+    validation: Validation<'_>,
+) -> Result<Capture, String> {
+    let sim = profile
+        .simulation
+        .as_ref()
+        .ok_or("для контрольного журнала нужна симуляция")?;
+    let channels = sim
+        .validation_channels
+        .as_deref()
+        .unwrap_or(&profile.channels);
+    let control = Capture::parse(validation.csv, channels)?;
+    if control.build() != &profile.build {
+        return Err("ревизия контрольного журнала отличается от ревизии профиля".into());
+    }
+    if control.fingerprint() == capture.fingerprint()
+        || matches!((receipt, validation.receipt), (Some(a), Some(b)) if a.capture_id == b.capture_id)
+    {
+        return Err("для контроля нужен отдельный опыт".into());
+    }
+    if let Some(source) = validation.receipt {
+        MeasuredCapture::verify(&control, &profile.build, source)?;
+    }
+    Ok(control)
 }
