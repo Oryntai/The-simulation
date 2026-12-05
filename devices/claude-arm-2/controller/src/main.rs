@@ -23,7 +23,7 @@ use sim_control::{ControlContract, ControlError, Controller, InputChannel, Input
 use sim_signal::{ChannelId, Command, Observation, PixelFormat, Rng, SignalId};
 
 use bottle::Bottle;
-use geometry::{Geometry, Mat, V3, add, angle_axis, apply, cross, dot, matmul, min_jerk, rot, scale, sub, transpose, unit};
+use geometry::{Geometry, Mat, V3, add, angle_axis, apply, cross, dot, matmul, min_jerk, norm, rot, scale, sub, transpose, unit};
 use pose_feedback::PoseFeedback;
 use scale::{Weighing, Window, Wrench};
 
@@ -31,9 +31,14 @@ const G: f64 = 9.80665;
 /// Постоянная фильтра весов, с: дрожь руки даёт ±4 г на 0.1 с.
 const FILTER_S: f64 = 0.25;
 const DT: f64 = 1.0 / 250.0;
+const TILT_ACCEL: f64 = 30.0;
+const FLOW_ACCEL: f64 = 0.3;
+const TILT_SPEED_FILTER_S: f64 = 0.044;
 const MAX_FLOW: f64 = 60e-6;
 const WEIGH_SETTLE: f64 = 0.35;
 const VERIFY_S: f64 = 1.10;
+/// Запас наведения: примерно 2–3 пикселя верхней камеры на рабочей глубине.
+const MUG_POSITION_MARGIN: f64 = 0.007;
 
 #[derive(Deserialize)]
 struct Config {
@@ -45,6 +50,8 @@ struct Config {
     /// Куда записать сводный кадр глубины навыка look (PGM) — для отладки.
     #[serde(default)]
     dump: Option<String>,
+    #[serde(default)]
+    overhead: Option<V3>,
     program: Vec<Skill>,
 }
 
@@ -54,20 +61,20 @@ struct Mug {
     center: [f64; 2],
     rim_z: f64,
     radius: f64,
+    outer: f64,
 }
 
-/// Система отсчёта налива: начало — ось найденной бутылки на столе, `a` — направление подхода
-/// (поперёк линии «бутылка — кружка»), `toward` — к кружке, z — вверх.
+/// Система хвата и постановки: начало на оси бутылки, `a` — подход, `across` — сжатие, z — вверх.
 #[derive(Clone, Copy)]
-struct PourFrame {
+struct PickupFrame {
     origin: [f64; 2],
     a: V3,
-    toward: V3,
+    across: V3,
 }
 
-impl PourFrame {
+impl PickupFrame {
     fn dir(&self, v: V3) -> V3 {
-        add(add(scale(self.a, v[0]), scale(self.toward, v[1])), [0.0, 0.0, v[2]])
+        add(add(scale(self.a, v[0]), scale(self.across, v[1])), [0.0, 0.0, v[2]])
     }
     fn point(&self, p: V3) -> V3 {
         let h = self.dir([p[0], p[1], 0.0]);
@@ -76,6 +83,19 @@ impl PourFrame {
 }
 
 /// Этап навыка «посмотреть»: переезд в позу, затем накопление свежих кадров.
+#[derive(Deserialize, Clone, Copy, Debug)]
+struct View {
+    p: V3,
+    approach: V3,
+    closing: V3,
+}
+
+impl View {
+    fn rotation(self) -> Mat {
+        geometry::frame(self.approach, self.closing)
+    }
+}
+
 enum Look {
     Moving(Path),
     Gathering { since: f64, stack: vision::Stack },
@@ -90,11 +110,25 @@ enum Skill {
     Grip { current: f64, t: f64 },
     /// Переезд центра захвата в точку `p` с осью подхода `approach` и осью сжатия `closing`.
     /// `joint` — по суставам, иначе по прямой в пространстве. `of = "бутылка"` — координаты и оси
-    /// в системе налива от найденной бутылки (x — подход, y — к кружке, z — высота над столом).
+    /// в системе найденной бутылки (x — подход, y — сжатие, z — высота над столом).
     Move { p: V3, approach: V3, closing: V3, t: f64, #[serde(default)] joint: bool, #[serde(default)] of: Option<String> },
     /// Посмотреть на стол: центр захвата в `p` с осями `approach`/`closing`, после остановки
     /// накопить `frames` свежих кадров глубины и найти бутылку и кружку.
-    Look { p: V3, approach: V3, closing: V3, t: f64, frames: usize, #[serde(default)] tare_sample: bool },
+    Look {
+        p: V3,
+        approach: V3,
+        closing: V3,
+        t: f64,
+        frames: usize,
+        #[serde(default)]
+        tare_sample: bool,
+        #[serde(default)]
+        retry: Option<View>,
+        #[serde(default)]
+        verify: bool,
+    },
+    /// Повторно измерить край кружки с вертикальной бутылкой в схвате.
+    RecheckMug { frames: usize },
     /// Снять статический отсчёт пустого схвата для многопозной тары.
     TareSample { t: f64 },
     /// Последний отсчёт и расчёт тары; для старых программ допустима одна поза.
@@ -155,6 +189,12 @@ struct PourState {
     lifted: bool,
     /// Центр захвата на начало отсечки: отсечка — поворот кистью вокруг него.
     cut_from: Option<V3>,
+    dry_target: Option<[f64; 6]>,
+    guard: scale::FlowGuard,
+    last_rim_frame: u64,
+    last_rim_seen: Option<f64>,
+    last_rim_center: Option<[f64; 2]>,
+    abort: bool,
 }
 
 /// Наклон к цели с ограничением скорости `rate` и ускорения `accel`: торможение заранее.
@@ -175,10 +215,10 @@ fn tilt_ready((theta, omega): (f64, f64), (actual, actual_speed): (f64, f64), ta
 
 fn flow_angle(stage: Stage, theta: f64, omega: f64, target: f64, cap: f64) -> (f64, f64) {
     let (rate, accel) = if stage == Stage::Tilt {
-        (3.0, 30.0)
+        (3.0, TILT_ACCEL)
     } else {
         // Если в следующий такт ещё переносится скорость запуска, сохраняем торможение.
-        (0.1, if omega.abs() > 0.1 { 30.0 } else { 0.3 })
+        (0.1, if omega.abs() > 0.1 { TILT_ACCEL } else { FLOW_ACCEL })
     };
     let (next, speed) = approach_angle(theta, omega, target.min(cap), rate, accel, DT);
     // При резком пересмотре объёма граница имеет приоритет над плавностью команды.
@@ -191,6 +231,7 @@ struct Inputs {
     force: [SignalId; 3],
     torque: [SignalId; 3],
     camera: SignalId,
+    overhead: Option<SignalId>,
 }
 
 struct Outputs {
@@ -211,10 +252,15 @@ struct Kent {
     spec: bottle::Spec,
     camera: vision::Camera,
     expect: vision::Expect,
-    /// Кружка и система налива — после навыка «посмотреть».
+    /// Край кружки и неподвижная система хвата и постановки бутылки.
     mug: Option<Mug>,
-    frame: Option<PourFrame>,
-    seen: Option<vision::Found>,
+    frame: Option<PickupFrame>,
+    bottle_seen: Option<([f64; 2], f64)>,
+    look_retry: bool,
+    overhead: Option<V3>,
+    overhead_depth: Option<(u64, Arc<[u8]>)>,
+    flow_bias: f64,
+    skip_pour: bool,
     look: Option<Look>,
     /// Последний кадр глубины: момент начала экспозиции и пиксели.
     depth: Option<(u64, Arc<[u8]>)>,
@@ -230,7 +276,7 @@ struct Kent {
     q_cmd: [f64; 6],
     grip: f64,
     path: Option<Path>,
-    /// Поза захвата для наклона и направление к кружке, запомненные в начале налива.
+    /// Поза бутылки для наклона и направление к кружке после повторного обзора.
     carry: Option<Mat>,
     toward_mug: V3,
     window: Window,
@@ -247,7 +293,71 @@ struct Kent {
     jaw_speed: f64,
 }
 
+fn overhead_rotation() -> Mat {
+    geometry::frame([0.0, 0.0, -1.0], [0.0, 1.0, 0.0])
+}
+
+fn distance_xy(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn gather(stack: &mut vision::Stack, depth: &Option<(u64, Arc<[u8]>)>, since: f64, frames: usize) -> Result<(), String> {
+    if stack.frames < frames
+        && let Some((captured, data)) = depth
+        && *captured >= (since * 1e9) as u64
+        && *captured > stack.last_captured
+    {
+        stack.add(data, *captured)?;
+    }
+    Ok(())
+}
+
 impl Kent {
+    fn new(config: Config, inputs: Inputs, outputs: Outputs) -> Self {
+        Self {
+            arm: config.arm,
+            geometry: config.geometry,
+            bottle: Bottle::new(&config.bottle),
+            spec: config.bottle,
+            camera: config.camera,
+            expect: config.expect,
+            mug: None,
+            frame: None,
+            bottle_seen: None,
+            look_retry: false,
+            overhead: config.overhead,
+            overhead_depth: None,
+            flow_bias: 0.0,
+            skip_pour: false,
+            look: None,
+            depth: None,
+            q_meas: [0.0; 6],
+            pose_feedback: PoseFeedback::default(),
+            dump: config.dump,
+            program: config.program,
+            inputs,
+            outputs,
+            index: 0,
+            since: 0.0,
+            started: false,
+            q_cmd: [0.0; 6],
+            grip: 0.0,
+            path: None,
+            carry: None,
+            toward_mug: [0.0; 3],
+            window: Window::default(),
+            tare_samples: Vec::new(),
+            tare: None,
+            mass: None,
+            filtered: None,
+            pour: None,
+            poured: 0.0,
+            open_limit: None,
+            jaw_prev: None,
+            jaw_speed: 0.0,
+        }
+    }
+
     /// Сила датчика в мировых осях по углам энкодеров.
     fn world_force(&self, q: &[f64; 6], f: V3) -> V3 {
         let (_, r) = self.geometry.forward(q);
@@ -286,7 +396,7 @@ impl Kent {
         self.window = Window::default();
     }
 
-    /// Точка и оси навыка в мире: как есть или в системе налива от найденной бутылки.
+    /// Точка и оси навыка в мире: как есть или в системе найденной бутылки.
     fn anchored(&self, of: Option<&str>, p: V3, approach: V3, closing: V3) -> Result<(V3, V3, V3), String> {
         match of {
             None => Ok((p, approach, closing)),
@@ -384,6 +494,154 @@ impl Kent {
         sub([mug.center[0], mug.center[1], z], scale(toward, shift))
     }
 
+    /// Запас по низу бутылки и стенке кружки вдоль проверяемого пути.
+    fn pour_clearance(&self, q: &[f64; 6], mug: Mug) -> bool {
+        let (tcp, r) = self.geometry.forward(q);
+        let axis = [r[0][1], r[1][1], r[2][1]];
+        let bottom = self.spec.mouth_above_grasp - self.spec.height;
+        let vertical_radius = self.spec.radius * (1.0 - axis[2].powi(2)).max(0.0).sqrt();
+        [bottom, 0.0, bottom + 0.195, self.spec.mouth_above_grasp].into_iter().all(|h| {
+            let p = add(tcp, scale(axis, h));
+            let at_neck = h == self.spec.mouth_above_grasp;
+            let radius = if at_neck { 0.014 } else { self.spec.radius };
+            p[2] - vertical_radius > 0.005
+                && (p[2] - radius > mug.rim_z + 0.005
+                    || distance_xy([p[0], p[1]], mug.center) > mug.outer + radius + 0.005)
+        })
+    }
+
+    fn joint_clearance(&self, q0: [f64; 6], q1: [f64; 6], mug: Mug) -> bool {
+        (0..=32).all(|i| {
+            let f = f64::from(i) / 32.0;
+            self.pour_clearance(&std::array::from_fn(|j| q0[j] + f * (q1[j] - q0[j])), mug)
+        })
+    }
+
+    /// Проверяем позы на полном и остаточном объёме и переходы между ними.
+    fn check_pour_candidate(
+        &self, carry: &Mat, start: [f64; 6], mug: Mug, volume: f64, end_volume: f64, head: f64,
+    ) -> Result<[f64; 6], String> {
+        let dry = (self.bottle.theta_for_head(volume, 0.0) - 10f64.to_radians()).max(0.0);
+        let launch = self.launch_aim(carry, dry, volume, head);
+        let mut q = start;
+        let pose = |mouth, theta, near: &[f64; 6]| {
+            let (r, axis) = self.tool_at(carry, theta);
+            self.geometry.inverse(sub(mouth, scale(axis, self.spec.mouth_above_grasp)), &r, near)
+        };
+        let first = pose(launch, dry, &q)?;
+        if !self.joint_clearance(start, first, mug) {
+            return Err("на сухом подходе мало зазора".into());
+        }
+        q = first;
+        let flow = self.bottle.theta_for_head(volume, head);
+        let check = |mouth, theta, q: [f64; 6]| -> Result<[f64; 6], String> {
+            let next = pose(mouth, theta, &q)?;
+            if next.iter().zip(q).any(|(a, b)| (a - b).abs() > 0.45) || !self.pour_clearance(&next, mug) {
+                return Err("мало зазора или разрыв ветви суставов".into());
+            }
+            Ok(next)
+        };
+        for i in 1..=12 {
+            let theta = dry + (flow - dry) * f64::from(i) / 12.0;
+            q = check(self.launch_aim(carry, theta, volume, head), theta, q)?;
+        }
+        for i in 0..=14 {
+            let remaining = volume + (end_volume - volume) * f64::from(i) / 14.0;
+            let theta = self.bottle.theta_for_head(remaining, head);
+            let mouth = self.aim(carry, theta, theta, remaining);
+            let (_, axis) = self.tool_at(carry, theta);
+            let (_, across) = self.tool_at(carry, theta - std::f64::consts::FRAC_PI_2);
+            let jet = self.bottle.jet(theta, remaining, G);
+            let lip = add(mouth, scale(across, jet.mouth_offset));
+            let impact = add(lip, bottle::landing(scale(axis, jet.speed), lip[2] - mug.rim_z, G));
+            if distance_xy([impact[0], impact[1]], mug.center) + 0.006 > mug.radius {
+                return Err("расчётная струя за краем кружки".into());
+            }
+            q = check(mouth, theta, q)?;
+        }
+        let (tcp, _) = self.geometry.forward(&q);
+        let theta = self.bottle.theta_for_head(end_volume, head);
+        let dry_cut = self.bottle.theta_for_head(end_volume, -0.008);
+        for i in 1..=8 {
+            let angle = theta + (dry_cut - theta) * f64::from(i) / 8.0;
+            let (r, axis) = self.tool_at(carry, angle);
+            q = check(add(tcp, scale(axis, self.spec.mouth_above_grasp)), angle, q)?;
+            if i == 8 {
+                let raised = add(tcp, [0.0, 0.0, 0.08]);
+                let raised_q = self.geometry.inverse(raised, &r, &q)?;
+                let mut upright = sub(raised, scale(self.toward(carry), 0.05));
+                upright[2] = upright[2].max(0.20);
+                let upright_q = self.geometry.inverse(upright, carry, &raised_q)?;
+                if !self.joint_clearance(q, raised_q, mug) || !self.joint_clearance(raised_q, upright_q, mug) {
+                    return Err("мало зазора при выпрямлении".into());
+                }
+                if let Some(Skill::Move { p, approach, closing, of, .. }) = self.program.get(self.index + 1) {
+                    let (p, approach, closing) = self.anchored(of.as_deref(), *p, *approach, *closing)?;
+                    let place = self.geometry.inverse(p, &geometry::frame(approach, closing), &upright_q)?;
+                    if !self.joint_clearance(upright_q, place, mug) {
+                        return Err("мало зазора на возврате к месту постановки".into());
+                    }
+                }
+            }
+        }
+        Ok(first)
+    }
+
+    fn plan_pour(&mut self, t: f64, mug: Mug, upper: f64) -> Result<([f64; 6], Option<[f64; 6]>), String> {
+        let (p, original) = self.geometry.forward(&self.q_cmd);
+        let state = self.pour.as_ref().expect("задано");
+        let (head, remaining) = (state.head, (upper - state.target / self.spec.density).max(0.0));
+        let delta = [mug.center[0] - p[0], mug.center[1] - p[1], 0.0];
+        if norm(delta) < mug.outer {
+            return Err("кружка слишком близко к удерживаемой бутылке".into());
+        }
+        let up = [original[0][1], original[1][1], original[2][1]];
+        self.toward_mug = unit(sub(delta, scale(up, dot(delta, up))));
+        let toward = self.toward_mug;
+        let nominal_radius = self.geometry.l1 + self.geometry.e_roll + self.geometry.l2b + mug.outer;
+        let planned = if self.overhead.is_none() {
+            let dry = (self.bottle.theta_for_head(upper, 0.0) - 10f64.to_radians()).max(0.0);
+            self.pour_pose(&original, self.launch_aim(&original, dry, upper, head), dry)
+        } else if self.frame.is_some_and(|f| dot(f.across, toward) < 0.0) {
+            Err("кружка с другой стороны схвата; проверяю подход через вертикальную позу".into())
+        } else if mug.center[0].hypot(mug.center[1]) > nominal_radius {
+            Err("кружка за обычной рабочей зоной; проверяю вынос с промежуточной позой".into())
+        } else if dot(apply(&original, [0.0, 0.0, 1.0]), delta).abs() > MUG_POSITION_MARGIN {
+            Err("новое направление к кружке требует пересогласовать ось отсечки".into())
+        } else {
+            self.check_pour_candidate(&original, self.q_cmd, mug, upper, remaining, head)
+        };
+        match planned {
+            Ok(dry) => {
+                self.carry = Some(original);
+                return Ok((dry, None));
+            }
+            Err(reason) => self.note(t, &format!("прямой подход: {reason}")),
+        }
+        let mut reason = String::from("нет свободной ветви выноса");
+        // Сначала совмещаем ось быстрого вращения кисти с осью отсечки.
+        // Остальные азимуты дают возможность обойти пределы суставов и вылета.
+        for degrees in [-90.0_f64, 90.0, -75.0, 75.0, -45.0, 45.0, 0.0] {
+            let a = apply(&rot([0.0, 0.0, 1.0], degrees.to_radians()), toward);
+            let r = geometry::frame(a, cross([0.0, 0.0, 1.0], a));
+            // Сначала вертикальная промежуточная поза, затем сухой вынос с другим хватом по азимуту.
+            let waypoint = add(p, [-0.025, 0.0, 0.045]);
+            let Ok(q) = self.geometry.inverse(waypoint, &r, &self.q_cmd) else { continue };
+            if !self.joint_clearance(self.q_cmd, q, mug) {
+                continue;
+            }
+            match self.check_pour_candidate(&r, q, mug, upper, remaining, head) {
+                Ok(dry) => {
+                    self.note(t, &format!("другой подход: поворот вокруг вертикали, промежуточная поза, азимут к кружке {degrees:+.0}°"));
+                    self.carry = Some(r);
+                    return Ok((q, Some(dry)));
+                }
+                Err(e) => reason = e,
+            }
+        }
+        Err(reason)
+    }
+
     fn record_static(&mut self, wrench: Option<Wrench>, mass: Option<f64>, second_half: bool) {
         if let Some(wrench) = wrench {
             let (_, r) = self.geometry.forward(&self.q_meas);
@@ -391,16 +649,68 @@ impl Kent {
         }
     }
 
+    fn flow_alarm(
+        &mut self, t: f64, raw_mass: Option<f64>, mug: Mug, carry: &Mat, angle: f64, speed: f64,
+    ) -> Option<String> {
+        let state = self.pour.as_mut()?;
+        let noise_angle = 0.75_f64.to_radians();
+        let flow = (state.stage == Stage::Flow).then(|| {
+            let volume = state.volume;
+            let lo = self.bottle.jet((angle - noise_angle).max(0.0), (volume - state.volume_margin).max(0.0), G);
+            let hi = self.bottle.jet(angle + noise_angle, volume + state.volume_margin, G);
+            // Коэффициент острой кромки оценён, а не идентифицирован для горла ПЭТ.
+            [lo.rate * 0.8, hi.rate * 1.2].map(|rate| rate * self.spec.density)
+        });
+        if let Some(reason) = state.guard.sample(t, raw_mass, flow, state.start_mass, speed, DT) {
+            return Some(reason);
+        }
+        let origin = self.overhead?;
+        let state = self.pour.as_mut()?;
+        let previous = *state.last_rim_seen.get_or_insert(t);
+        if t - previous > 0.30 {
+            return Some("верхняя камера потеряла край кружки".into());
+        }
+        let (captured, frame) = self.overhead_depth.as_ref()?;
+        if *captured <= state.last_rim_frame || t - *captured as f64 * 1e-9 > 0.1 {
+            return None;
+        }
+        state.last_rim_frame = *captured;
+        let prior = state.last_rim_center.unwrap_or(mug.center);
+        let observed = vision::track_rim(frame, &self.camera, origin, self.flow_bias, Mug { center: prior, ..mug })?;
+        let old = state.last_rim_center.replace(observed.center);
+        state.last_rim_seen = Some(t);
+        let jet = self.bottle.jet(angle, state.volume, G);
+        let shift = distance_xy(observed.center, mug.center);
+        if shift <= MUG_POSITION_MARGIN {
+            return None;
+        }
+        let (tcp, measured) = self.geometry.forward(&self.q_meas);
+        let axis = [measured[0][1], measured[1][1], measured[2][1]];
+        let (_, across) = self.tool_at(carry, angle - std::f64::consts::FRAC_PI_2);
+        let lip = add(add(tcp, scale(axis, self.spec.mouth_above_grasp)), scale(across, jet.mouth_offset));
+        let impact = add(lip, bottle::landing(scale(axis, jet.speed), lip[2] - mug.rim_z, G));
+        // Кадр задержан примерно на 30 мс. Поворот до прекращения течения и полёт
+        // струи у края занимают ещё порядка 100–150 мс.
+        let lead = old.map_or(0.0, |_| 0.18 / (t - previous).max(1.0 / 30.0));
+        let projected = std::array::from_fn(|i| observed.center[i] + lead * (observed.center[i] - old.unwrap_or(observed.center)[i]));
+        let unsafe_jet = [observed.center, projected].into_iter().any(|center|
+            distance_xy(center, [impact[0], impact[1]]) + MUG_POSITION_MARGIN >= mug.radius);
+        unsafe_jet.then(|| format!("кружка сместилась на {:.1} мм, расчётная струя выходит за край", shift * 1000.0))
+    }
+
+    fn emergency_cut(&mut self, t: f64, reason: &str) {
+        let state = self.pour.as_mut().expect("задано");
+        state.abort = true;
+        self.skip_pour = true;
+        state.stage = Stage::Cut;
+        state.since = t;
+        // Верхняя оценка объёма: сухая цель остаётся действительной при ошибке весов.
+        state.transition_angle = self.bottle.theta_for_head(state.launch_upper, -0.012).min(state.theta);
+        self.note(t, &format!("аварийная отсечка Cut → Upright: {reason}"));
+    }
+
     fn pour_step(&mut self, t: f64, wrench: Option<Wrench>, raw_mass: Option<f64>) -> Result<bool, String> {
         let Some(mug) = self.mug else { return Err("налив без кружки: сначала навык look".into()) };
-        if self.carry.is_none() {
-            let (p, r) = self.geometry.forward(&self.q_cmd);
-            let up = [r[0][1], r[1][1], r[2][1]];
-            let d = [mug.center[0] - p[0], mug.center[1] - p[1], 0.0];
-            self.toward_mug = unit(sub(d, scale(up, dot(d, up))));
-            self.carry = Some(r);
-        }
-        let carry = self.carry.expect("задано");
         let Some(mass) = self.filtered else { return Err("налив без взвешивания".into()) };
         let state = self.pour.as_mut().expect("состояние налива задано");
         let measured = ((mass - self.spec.empty_kg) / self.spec.density).max(0.0);
@@ -421,6 +731,32 @@ impl Kent {
         };
         let poured = (state.start_mass - self.spec.empty_kg) - volume * self.spec.density;
         self.poured = poured;
+        if self.carry.is_none() {
+            let head = state.head;
+            match self.plan_pour(t, mug, upper) {
+                Ok((first, dry_target)) => {
+                    let carry = self.carry.expect("поза налива");
+                    let theta = (self.bottle.theta_for_head(upper, 0.0) - 10f64.to_radians()).max(0.0);
+                    let mouth = self.launch_aim(&carry, theta, upper, head);
+                    let state = self.pour.as_mut().expect("задано");
+                    state.theta = theta;
+                    state.mouth = mouth;
+                    state.transition_angle = self.bottle.theta_for_head(upper, head);
+                    state.launch_upper = upper;
+                    state.path = Some(Path::Joint {
+                        q0: self.q_cmd, q1: first, t0: t, dur: if dry_target.is_some() { 1.5 } else { 3.0 },
+                    });
+                    state.dry_target = dry_target;
+                }
+                Err(reason) => {
+                    self.skip_pour = true;
+                    self.note(t, &format!("отказ от налива: кружка недостижима для безопасного налива ({reason}), бутылку ставлю обратно"));
+                    return Ok(true);
+                }
+            }
+        }
+        let carry = self.carry.expect("поза налива");
+        let state = self.pour.as_mut().expect("задано");
         let stage = state.stage;
         let (theta_now, mouth_now) = (state.theta, state.mouth);
         if (t * 250.0).round() as i64 % 125 == 0 {
@@ -430,27 +766,13 @@ impl Kent {
         let state = self.pour.as_mut().expect("состояние налива задано");
         match stage {
             Stage::Approach => {
-                if state.path.is_none() {
-                    // Наклон до начала течения минус 10°: вода ещё не идёт.
-                    // Горло заранее ставим по диапазону сноса при запуске.
-                    let onset = self.bottle.theta_for_head(upper, 0.0);
-                    let theta = (onset - 10f64.to_radians()).max(0.0);
-                    let head = state.head;
-                    let flow = self.bottle.theta_for_head(upper, head);
-                    let mouth = self.launch_aim(&carry, theta, upper, head);
-                    let q1 = self.pour_pose(&carry, mouth, theta)?;
-                    let state = self.pour.as_mut().expect("задано");
-                    state.theta = theta;
-                    state.mouth = mouth;
-                    state.transition_angle = flow;
-                    state.launch_upper = upper;
-                    state.path = Some(Path::Joint { q0: self.q_cmd, q1, t0: t, dur: 3.0 });
-                }
                 let path = self.pour.as_mut().expect("задано").path.take().expect("путь задан");
                 let done = self.follow(&path, t)?;
                 let state = self.pour.as_mut().expect("задано");
                 state.path = Some(path);
-                if done {
+                if done && let Some(q1) = state.dry_target.take() {
+                    state.path = Some(Path::Joint { q0: self.q_cmd, q1, t0: t, dur: 3.0 });
+                } else if done {
                     state.stage = Stage::Tilt;
                     state.since = t;
                     state.began = t;
@@ -474,12 +796,19 @@ impl Kent {
                 let actual_angle = dot(up(&carry), up(&measured_r)).clamp(-1.0, 1.0).acos();
                 // Скорость по энкодерам сглаживаем, чтобы квант угла не гнал фазу.
                 let actual_speed = state.measured_tilt.map_or(0.0, |(previous, speed)| {
-                    speed + ((actual_angle - previous) - speed * DT) / 0.044
+                    speed + ((actual_angle - previous) - speed * DT) / TILT_SPEED_FILTER_S
                 });
+                let lead = state.lead;
+                let began = state.began;
+                let max_s = state.max_s;
+                if let Some(reason) = self.flow_alarm(t, raw_mass, mug, &carry, actual_angle, actual_speed) {
+                    self.emergency_cut(t, &reason);
+                    return Ok(false);
+                }
                 // Упреждение: отставание фильтра и вода, что вытечет за время отсечки.
                 let flow = self.bottle.jet(theta, volume, G).rate.min(MAX_FLOW) * self.spec.density;
-                let anticipation = state.lead + flow * (FILTER_S + 0.15);
-                let cut = poured >= target_g - anticipation || t - state.began >= state.max_s;
+                let anticipation = lead + flow * (FILTER_S + 0.15);
+                let cut = poured >= target_g - anticipation || t - began >= max_s;
                 let cut_angle = cut.then(|| self.bottle.theta_for_head(upper, -0.008));
                 let goal = if stage == Stage::Tilt {
                     self.launch_aim(&carry, theta, upper, head)
@@ -489,7 +818,13 @@ impl Kent {
                 // Горло к точке наводки — сглаженно (постоянная 0.5 с), без ступенек скорости.
                 let step = 0.03 * dt;
                 let mouth = std::array::from_fn(|i| mouth0[i] + ((goal[i] - mouth0[i]) * dt / 0.5).clamp(-step, step));
-                self.q_cmd = self.pour_pose(&carry, mouth, theta)?;
+                match self.pour_pose(&carry, mouth, theta) {
+                    Ok(q) => self.q_cmd = q,
+                    Err(reason) => {
+                        self.emergency_cut(t, &reason);
+                        return Ok(false);
+                    }
+                }
                 let state = self.pour.as_mut().expect("задано");
                 state.theta = theta;
                 state.omega = omega;
@@ -526,9 +861,9 @@ impl Kent {
                 state.theta = theta;
                 state.omega = omega;
                 if (theta - target).abs() < 1e-4 && omega.abs() < 0.05 {
-                    state.stage = Stage::Settle;
+                    state.stage = if state.abort { Stage::Upright } else { Stage::Settle };
                     state.since = t;
-                    self.note(t, "конец команды отсечки, начало выдержки");
+                    self.note(t, if self.pour.as_ref().is_some_and(|s| s.abort) { "конец аварийной отсечки, выпрямление" } else { "конец команды отсечки, начало выдержки" });
                 }
             }
             Stage::Settle => {
@@ -590,6 +925,196 @@ impl Kent {
             }
         }
         Ok(false)
+    }
+
+    fn stop_before_grip(&mut self, t: f64, reason: &str) {
+        self.note(t, &format!("отказ до хвата: {reason}"));
+        self.index = self.program.len();
+        self.look = None;
+    }
+
+    fn pickup_frame(&self, origin: [f64; 2], mug: Mug) -> PickupFrame {
+        let d = unit([mug.center[0] - origin[0], mug.center[1] - origin[1], 0.0]);
+        let side = if d[1] < 0.0 { -1.0 } else { 1.0 };
+        // Подход со стороны основания. При большом выносе по x берём бутылку вдоль x.
+        let a = if d[1].abs() < 0.5 { [1.0, 0.0, 0.0] } else { scale([d[1], -d[0], 0.0], side) };
+        PickupFrame { origin, a, across: [-a[1], a[0], 0.0] }
+    }
+
+    fn look_step(
+        &mut self, t: f64, wrench: Option<Wrench>, view: View, dur: f64, frames: usize,
+        tare_sample: bool, retry: Option<View>, verify: bool,
+    ) -> Result<(), String> {
+        match self.look.take() {
+            None => {
+                let q1 = self.geometry.inverse(view.p, &view.rotation(), &self.q_cmd)?;
+                self.look = Some(Look::Moving(Path::Joint { q0: self.q_cmd, q1, t0: t, dur }));
+            }
+            Some(Look::Moving(path)) => {
+                self.look = Some(if self.follow(&path, t)? {
+                    Look::Gathering { since: t, stack: vision::Stack::new(&self.camera) }
+                } else {
+                    Look::Moving(path)
+                });
+            }
+            Some(Look::Gathering { since, mut stack }) => {
+                if tare_sample && t >= since + 0.4 {
+                    self.record_static(wrench, None, false);
+                }
+                gather(&mut stack, &self.depth, since + 0.4, frames)?;
+                let tare = self.window.sample().filter(|_| tare_sample);
+                if stack.frames < frames || (tare_sample && tare.is_none()) {
+                    if t - since > 3.0 {
+                        let reason = if stack.frames < frames {
+                            format!("камера: {} свежих кадров из {frames}", stack.frames)
+                        } else {
+                            "неподвижная тара ATI в позе камеры не набрана".into()
+                        };
+                        if verify {
+                            self.note(t, &format!("постановка не подтверждена: {reason}"));
+                            self.next_skill(t);
+                        } else {
+                            self.stop_before_grip(t, &reason);
+                        }
+                    } else {
+                        self.look = Some(Look::Gathering { since, stack });
+                    }
+                    return Ok(());
+                }
+                if !verify && let Some(path) = &self.dump {
+                    let _ = std::fs::write(path, stack.pgm(&self.camera));
+                }
+                let (tcp, r) = self.geometry.forward(&self.q_meas);
+                let (bottle, mut mug, lean, bias, table_points) = match vision::scene(&stack, &self.camera, tcp, &r) {
+                    Ok(scene) => {
+                        let bottle = scene.bottle(&self.expect);
+                        let center = bottle.as_ref().ok().map(|b| b.0);
+                        let lean = center.filter(|_| verify).and_then(|c| scene.bottle_lean(c, &self.expect));
+                        let (bias, table_points) = (scene.bias, scene.table_points);
+                        (bottle, scene.mug(&self.camera, &self.expect, center), lean, bias, table_points)
+                    }
+                    Err(reason) => (Err(reason.clone()), Err(reason), None, 0.0, 0),
+                };
+                if mug.is_err() && (verify || self.look_retry)
+                    && let Some(wide) = self.wide_mug(t, bottle.as_ref().ok().map(|b| b.0))
+                {
+                    mug = Ok(wide);
+                }
+                if !verify {
+                    self.bottle_seen = bottle.as_ref().ok().copied().or(self.bottle_seen);
+                    self.mug = mug.as_ref().ok().copied().or(self.mug);
+                }
+                let found = if verify {
+                    bottle.as_ref().ok().copied().zip(mug.as_ref().ok().copied())
+                } else {
+                    self.bottle_seen.zip(self.mug)
+                };
+                let Some(((center, shoulder), new_mug)) = found else {
+                    let reason = bottle.err().into_iter().chain(mug.err()).collect::<Vec<_>>().join("; ");
+                    if !self.look_retry && let Some(view) = retry {
+                        self.note(t, &format!("второй взгляд: {reason}"));
+                        match self.geometry.inverse(view.p, &view.rotation(), &self.q_cmd) {
+                            Ok(q1) => {
+                                self.look_retry = true;
+                                self.window = Window::default();
+                                self.look = Some(Look::Moving(Path::Joint { q0: self.q_cmd, q1, t0: t, dur: dur.min(1.1) }));
+                                return Ok(());
+                            }
+                            Err(e) => self.note(t, &format!("вторая поза недостижима: {e}")),
+                        }
+                    }
+                    if verify {
+                        self.note(t, &format!("постановка не подтверждена: {reason}"));
+                        self.look_retry = false;
+                        self.next_skill(t);
+                    } else {
+                        self.stop_before_grip(t, &reason);
+                    }
+                    return Ok(());
+                };
+                self.look_retry = false;
+                self.note(t, &format!(
+                    "вижу: бутылка ({:.1}, {:.1}) мм, плечики до {:.1} мм; кружка ({:.1}, {:.1}) мм, край {:.1} мм,                      радиус {:.1}/{:.1} мм; смещение глубины {:.2} мм по {} точкам стола, кадров {}",
+                    center[0] * 1e3, center[1] * 1e3, shoulder * 1e3,
+                    new_mug.center[0] * 1e3, new_mug.center[1] * 1e3, new_mug.rim_z * 1e3,
+                    new_mug.radius * 1e3, new_mug.outer * 1e3, bias * 1e3, table_points, stack.frames));
+                if verify {
+                    let frame = self.frame.expect("исходная поза бутылки");
+                    let error = distance_xy(center, frame.origin);
+                    let mug_shift = self.mug.map_or(0.0, |old| distance_xy(old.center, new_mug.center));
+                    let confirmed = error <= 0.020 && lean.is_some_and(|angle| angle.to_degrees() <= 8.0);
+                    self.note(t, &format!("{}: бутылка смещена на {:.1} мм, наклон {:.1}°, кружка смещена на {:.1} мм",
+                        if confirmed { "постановка подтверждена" } else { "постановка не подтверждена" },
+                        error * 1e3, lean.unwrap_or(f64::NAN).to_degrees(), mug_shift * 1e3));
+                    self.bottle_seen = Some((center, shoulder));
+                    self.mug = Some(new_mug);
+                } else {
+                    self.tare_samples.extend(tare);
+                    self.frame = Some(self.pickup_frame(center, new_mug));
+                    // Даже при горизонтальной оси бутылки горло дальше TCP не более чем на эту длину.
+                    let reach = self.geometry.l1 + self.geometry.e_roll + self.geometry.l2b + self.geometry.tcp
+                        + self.spec.mouth_above_grasp + new_mug.radius;
+                    if self.overhead.is_some() && new_mug.center[0].hypot(new_mug.center[1]) > reach {
+                        self.stop_before_grip(t, "кружка за физическим вылетом горла");
+                        return Ok(());
+                    }
+                }
+                self.next_skill(t);
+            }
+        }
+        Ok(())
+    }
+
+    fn wide_mug(&self, t: f64, bottle: Option<[f64; 2]>) -> Option<Mug> {
+        let origin = self.overhead?;
+        let (captured, data) = self.overhead_depth.as_ref()?;
+        if t - *captured as f64 * 1e-9 > 0.1 {
+            return None;
+        }
+        let camera = vision::Camera { mount: [0.0; 3], ..self.camera };
+        let mut stack = vision::Stack::new(&camera);
+        stack.add(data, *captured).ok()?;
+        vision::scene(&stack, &camera, origin, &overhead_rotation()).ok()?.mug(&camera, &self.expect, bottle).ok()
+    }
+
+    fn recheck_mug(&mut self, t: f64, frames: usize) -> Result<(), String> {
+        let origin = self.overhead.ok_or("для повторного обзора нужна верхняя камера")?;
+        let camera = vision::Camera { mount: [0.0; 3], ..self.camera };
+        let rotation = overhead_rotation();
+        let mut stack = match self.look.take() {
+            Some(Look::Gathering { stack, .. }) => stack,
+            _ => vision::Stack::new(&camera),
+        };
+        gather(&mut stack, &self.overhead_depth, self.since, frames)?;
+        if stack.frames >= frames {
+            let (held, _) = self.geometry.forward(&self.q_meas);
+            let old = self.mug.expect("первичный обзор");
+            let result = vision::scene(&stack, &camera, origin, &rotation).and_then(|scene| {
+                self.flow_bias = scene.bias;
+                scene.mug(&camera, &self.expect, Some([held[0], held[1]]))
+            });
+            match result {
+                Ok(mug) => {
+                    self.note(t, &format!(
+                        "повторный взгляд с бутылкой: кружка ({:.1}, {:.1}) мм, край {:.1} мм, радиус {:.1} мм, сдвиг {:.1} мм",
+                        mug.center[0] * 1e3, mug.center[1] * 1e3, mug.rim_z * 1e3, mug.radius * 1e3,
+                        distance_xy(old.center, mug.center) * 1e3));
+                    self.mug = Some(mug);
+                    self.next_skill(t);
+                    return Ok(());
+                }
+                Err(reason) => self.note(t, &format!("повторный взгляд: {reason}")),
+            }
+        } else if t - self.since < 0.85 {
+            self.look = Some(Look::Gathering { since: self.since, stack });
+            return Ok(());
+        } else {
+            self.note(t, "повторный взгляд: нет свежих кадров верхней камеры");
+        }
+        self.skip_pour = true;
+        self.note(t, "отказ от налива: край кружки не подтверждён, бутылку ставлю обратно");
+        self.next_skill(t);
+        Ok(())
     }
 
     fn run_skill(&mut self, t: f64, wrench: Option<Wrench>, raw_mass: Option<f64>) -> Result<(), String> {
@@ -667,6 +1192,10 @@ impl Kent {
                 }
             }
             Skill::Pour { grams, head_mm, lead_g, max_s, .. } => {
+                if self.skip_pour && self.pour.is_none() {
+                    self.next_skill(t);
+                    return Ok(());
+                }
                 if self.pour.is_none() {
                     let start = self.mass.ok_or("налив без взвешивания")?;
                     self.pour = Some(PourState {
@@ -690,6 +1219,12 @@ impl Kent {
                         measured_tilt: None,
                         lifted: false,
                         cut_from: None,
+                        dry_target: None,
+                        guard: scale::FlowGuard::default(),
+                        last_rim_frame: 0,
+                        last_rim_seen: None,
+                        last_rim_center: None,
+                        abort: false,
                     });
                 }
                 if self.pour_step(t, wrench, raw_mass)? {
@@ -697,61 +1232,10 @@ impl Kent {
                     self.next_skill(t);
                 }
             }
-            Skill::Look { p, approach, closing, t: dur, frames, tare_sample } => match self.look.take() {
-                None => {
-                    let q1 = self.geometry.inverse(p, &geometry::frame(approach, closing), &self.q_cmd)?;
-                    self.look = Some(Look::Moving(Path::Joint { q0: self.q_cmd, q1, t0: t, dur }));
-                }
-                Some(Look::Moving(path)) => {
-                    self.look = Some(if self.follow(&path, t)? {
-                        Look::Gathering { since: t, stack: vision::Stack::new(&self.camera) }
-                    } else {
-                        Look::Moving(path)
-                    });
-                }
-                Some(Look::Gathering { since, mut stack }) => {
-                    // Только кадры, экспозиция которых началась через 0.4 с после остановки.
-                    let settle = ((since + 0.4) * 1e9) as u64;
-                    if tare_sample && t >= since + 0.4 {
-                        self.record_static(wrench, None, false);
-                    }
-                    if stack.frames < frames
-                        && let Some((captured, data)) = &self.depth
-                        && *captured >= settle
-                        && *captured > stack.last_captured
-                    {
-                        stack.add(data, *captured)?;
-                    }
-                    let tare = self.window.sample().filter(|_| tare_sample);
-                    if stack.frames < frames || (tare_sample && tare.is_none()) {
-                        if t - since > 3.0 {
-                            if stack.frames >= frames {
-                                return Err("неподвижная тара ATI в позе камеры не набрана".into());
-                            }
-                            return Err(format!("за 3 с пришло {} свежих кадров глубины из {frames}", stack.frames));
-                        }
-                        self.look = Some(Look::Gathering { since, stack });
-                        return Ok(());
-                    }
-                    self.tare_samples.extend(tare);
-                    if let Some(path) = &self.dump {
-                        let _ = std::fs::write(path, stack.pgm(&self.camera));
-                    }
-                    let (tcp, r) = self.geometry.forward(&self.q_meas);
-                    let found = vision::find(&stack, &self.camera, &self.expect, tcp, &r)?;
-                    let toward = unit([found.mug_center[0] - found.bottle[0], found.mug_center[1] - found.bottle[1], 0.0]);
-                    self.frame = Some(PourFrame { origin: found.bottle, a: [toward[1], -toward[0], 0.0], toward });
-                    self.mug = Some(Mug { center: found.mug_center, rim_z: found.mug_rim, radius: found.mug_radius });
-                    self.seen = Some(found);
-                    self.note(t, &format!(
-                        "вижу: бутылка ({:.1}, {:.1}) мм, плечики до {:.1} мм; кружка ({:.1}, {:.1}) мм, край {:.1} мм, \
-                         радиус {:.1}/{:.1} мм; смещение глубины {:.2} мм по {} точкам стола, кадров {}",
-                        found.bottle[0] * 1e3, found.bottle[1] * 1e3, found.bottle_shoulder_z * 1e3,
-                        found.mug_center[0] * 1e3, found.mug_center[1] * 1e3, found.mug_rim * 1e3,
-                        found.mug_radius * 1e3, found.mug_outer * 1e3, found.bias * 1e3, found.table_points, stack.frames));
-                    self.next_skill(t);
-                }
-            },
+            Skill::Look { p, approach, closing, t: dur, frames, tare_sample, retry, verify } => {
+                self.look_step(t, wrench, View { p, approach, closing }, dur, frames, tare_sample, retry, verify)?;
+            }
+            Skill::RecheckMug { frames } => self.recheck_mug(t, frames)?,
             Skill::Wait { t: dur } => {
                 if elapsed >= dur {
                     self.next_skill(t);
@@ -789,6 +1273,12 @@ impl Controller for Kent {
             && self.depth.as_ref().is_none_or(|(c, _)| *c != frame.captured.0)
         {
             self.depth = Some((frame.captured.0, Arc::clone(&frame.data)));
+        }
+        if let Some(frame) = self.inputs.overhead.and_then(|id| observation.frame(id))
+            && frame.valid && frame.format == PixelFormat::DepthMm16
+            && self.overhead_depth.as_ref().is_none_or(|(c, _)| *c != frame.captured.0)
+        {
+            self.overhead_depth = Some((frame.captured.0, Arc::clone(&frame.data)));
         }
         let raw_mass = force.and_then(|f| self.mass_of(self.world_force(&q, f)[2]));
         // Фильтр весов в движении; статические окна используют исходные отсчёты.
@@ -833,7 +1323,9 @@ impl Controller for Kent {
         targets.push((self.outputs.poured, self.poured));
         targets.push((self.outputs.tilt, self.pour.as_ref().map_or(0.0, |p| p.theta)));
         targets.push((self.outputs.stage, self.index as f64));
-        let seen = self.seen.map_or([0.0; 4], |f| [f.bottle[0], f.bottle[1], f.mug_center[0], f.mug_center[1]]);
+        let (bx, by) = self.bottle_seen.map_or((0.0, 0.0), |([x, y], _)| (x, y));
+        let [mx, my] = self.mug.map_or([0.0; 2], |m| m.center);
+        let seen = [bx, by, mx, my];
         targets.extend(self.outputs.seen.iter().zip(seen).map(|(c, v)| (*c, v)));
         Ok(Command { targets })
     }
@@ -901,35 +1393,35 @@ fn run() -> Result<(), Box<dyn Error>> {
         outputs.push(OutputChannel { id, name: a.take("имя выхода")?, unit: a.take("единица выхода")?, max_age_ns: out_age });
     }
     let config: Config = serde_json::from_str(&a.take("программа JSON")?)?;
+    let overhead = if config.overhead.is_some() {
+        let id = SignalId(a.num("номер верхней камеры")?);
+        channels.push(InputChannel {
+            id,
+            name: a.take("имя верхней камеры")?,
+            unit: a.take("единица верхней камеры")?,
+            kind: InputKind::Image {
+                format: PixelFormat::DepthMm16,
+                max_capture_age_ns: a.num("срок экспозиции")?,
+                max_delivery_age_ns: a.num("срок доставки")?,
+            },
+        });
+        Some(id)
+    } else {
+        None
+    };
     if a.0.next().is_some() {
         return Err("лишние параметры".into());
     }
-    let bottle = Bottle::new(&config.bottle);
     let contract = ControlContract::new(channels, outputs)?;
-    let kent = Kent {
-        arm: config.arm,
-        geometry: config.geometry,
-        bottle,
-        spec: config.bottle,
-        camera: config.camera,
-        expect: config.expect,
-        mug: None,
-        frame: None,
-        seen: None,
-        look: None,
-        depth: None,
-        q_meas: [0.0; 6],
-        pose_feedback: PoseFeedback::default(),
-        dump: config.dump,
-        program: config.program,
-        inputs: Inputs {
+    let inputs = Inputs {
             joints: std::array::from_fn(|i| ids[i]),
             jaw: ids[6],
             force: [ids[7], ids[8], ids[9]],
             torque: [ids[10], ids[11], ids[12]],
             camera,
-        },
-        outputs: Outputs {
+            overhead,
+    };
+    let outputs = Outputs {
             joints: std::array::from_fn(|i| out_ids[i]),
             gripper: out_ids[6],
             mass: out_ids[7],
@@ -937,26 +1429,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             tilt: out_ids[9],
             stage: out_ids[10],
             seen: [out_ids[11], out_ids[12], out_ids[13], out_ids[14]],
-        },
-        index: 0,
-        since: 0.0,
-        started: false,
-        q_cmd: [0.0; 6],
-        grip: 0.0,
-        path: None,
-        carry: None,
-        toward_mug: [0.0; 3],
-        window: Window::default(),
-        tare_samples: Vec::new(),
-        tare: None,
-        mass: None,
-        filtered: None,
-        pour: None,
-        poured: 0.0,
-        open_limit: None,
-        jaw_prev: None,
-        jaw_speed: 0.0,
     };
+    let kent = Kent::new(config, inputs, outputs);
     serve_worker(io::stdin().lock(), io::stdout().lock(), &contract, limit, kent)
         .map_err(|e: ControlError| -> Box<dyn Error> { e.to_string().into() })
 }
@@ -974,6 +1448,51 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn подход_выбирается_по_видимой_кружке() {
+        let args = include_str!("../../control.toml").lines().find_map(|l| l.strip_prefix("args = ")).unwrap();
+        let args: Vec<String> = serde_json::from_str(args).unwrap();
+        let config: Config = serde_json::from_str(&args[args.len() - 6]).unwrap();
+        let sig = SignalId(0);
+        let ch = ChannelId(0);
+        let mut kent = Kent::new(config,
+            Inputs { joints: [sig; 6], jaw: sig, force: [sig; 3], torque: [sig; 3], camera: sig, overhead: Some(sig) },
+            Outputs { joints: [ch; 6], gripper: ch, mass: ch, poured: ch, tilt: ch, stage: ch, seen: [ch; 4] });
+        let cases = [
+            ([0.45, -0.10], [0.45, 0.10], None, false),
+            ([0.40, -0.06], [0.50, 0.15], None, false),
+            ([0.50, -0.14], [0.41, 0.06], None, false),
+            ([0.45, -0.10], [0.45, 0.10], Some([0.50, 0.10]), true),
+            ([0.45, 0.10], [0.45, -0.10], None, true),
+            ([0.45, -0.10], [0.68, 0.09], None, true),
+            ([0.45, -0.10], [0.45, 0.425], None, true),
+        ];
+        kent.index = kent.program.iter().position(|s| matches!(s, Skill::Pour { .. })).unwrap();
+        for (origin, initial, moved, waypoint) in cases {
+            let pickup_mug = Mug { center: initial, rim_z: 0.095, radius: 0.037, outer: 0.041 };
+            let mug = Mug { center: moved.unwrap_or(initial), ..pickup_mug };
+            let frame = kent.pickup_frame(origin, pickup_mug);
+            let r = geometry::frame(frame.a, frame.across);
+            kent.frame = Some(frame);
+            kent.mug = Some(mug);
+            kent.q_cmd = kent.geometry.inverse(frame.point([0.0, -0.008, 0.20]), &r, &[0.0; 6]).unwrap();
+            kent.mass = Some(Weighing { kg: 1.0332, up: [0.0, 1.0, 0.0], uncertainty: 0.001, drift: 0.0 });
+            kent.filtered = Some(1.0332);
+            kent.pour = None;
+            kent.carry = None;
+            let index = kent.index;
+            kent.run_skill(0.0, None, Some(1.0332)).unwrap();
+            assert_eq!(kent.index, index, "кружка {:?}", mug.center);
+            assert_eq!(kent.pour.as_ref().unwrap().dry_target.is_some(), waypoint, "кружка {:?}", mug.center);
+        }
+        let index = kent.index;
+        kent.emergency_cut(0.1, "проверка перехода");
+        kent.run_skill(0.104, None, Some(1.0332)).unwrap();
+        assert_eq!(kent.index, index, "отсечка не прерывает текущий навык");
+        assert!(kent.skip_pour);
+        assert!(matches!(kent.pour.as_ref().unwrap().stage, Stage::Cut | Stage::Upright));
+    }
 
     #[test]
     fn pour_accepts_programs_with_or_without_legacy_deadline() {

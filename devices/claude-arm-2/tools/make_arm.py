@@ -616,12 +616,14 @@ def bottle(water_ml=WATER_ML, pet=PET_KG):
 MUG_R_IN, MUG_R_OUT, MUG_H, MUG_FLOOR = 0.037, 0.041, 0.095, 0.006
 
 
-def mug():
+def mug(push=False):
     m = 0.32
     walls = 16
     lines = ["# Керамическая кружка: внутри Ø74 × 89 мм (383 мл), стенка 4 мм, дно 6 мм. Пишет tools/make_arm.py.",
              'format = 3', 'name = "кружка"', "", "[[links]]", 'name = "корпус"', "",
              "[links.joint]", 'kind = "free"', 'name = "корпус"', "damping = 0.0", "friction_loss = 0.0", "armature = 0.0", ""]
+    if push:
+        lines += ['efforts = [{ name = "сдвиг", dof = 0 }]', ""]
     parts = [(0.06, "cylinder", (MUG_R_OUT, MUG_FLOOR), [0.0, 0.0, MUG_FLOOR / 2], None),
              (0.22, "cylinder", (MUG_R_OUT, MUG_H), [0.0, 0.0, MUG_H / 2], None),
              (0.04, "box", (0.03, 0.012, 0.06), [-0.058, 0.0, 0.05], None)]
@@ -651,35 +653,51 @@ def mug():
 BOTTLE_AT = (0.45, -0.10)
 MUG_AT = (0.45, 0.10)
 # Раскладки стола: где бутылка, где кружка и куда смотрит ручка кружки (поворот вокруг z, °).
-# Контроллер их не знает: находит предметы камерой. Кружка — слева от бутылки (по +y от неё).
+# Контроллер их не знает: находит предметы камерой.
 LAYOUTS = {
     "": (BOTTLE_AT, MUG_AT, 0.0),
     "b": ((0.40, -0.06), (0.50, 0.15), 120.0),
     "c": ((0.50, -0.14), (0.41, 0.06), 250.0),
+    "shift": (BOTTLE_AT, MUG_AT, 0.0),
+    "right": ((0.45, 0.10), (0.45, -0.10), 0.0),
+    "far": (BOTTLE_AT, (0.68, 0.09), 120.0),
+    "unreachable": (BOTTLE_AT, (0.925, 0.10), 0.0),
+    "out-of-view": (BOTTLE_AT, (0.45, 0.425), 0.0),
+    "cut": (BOTTLE_AT, MUG_AT, 0.0),
 }
+
+
+# Верхняя камера наблюдает край, когда камера на ладони закрыта бутылкой.
+OVERHEAD = [0.68, 0.04, 0.68]
+PUSH_LAYOUTS = {"shift", "cut"}
 
 
 def world(physics_hz=30000, extra="", layout=""):
     bottle_at, mug_at, mug_yaw = LAYOUTS[layout]
+    table_x = 1.10 if layout == "unreachable" else 0.80
+    mug_file = "mug-push.toml" if layout in PUSH_LAYOUTS else "mug.toml"
     return "\n".join([
         "# Рука Claude, эскиз 2, на краю стола; литровая бутылка воды и кружка. Пишет tools/make_arm.py.",
         "format = 3", 'name = "Кронштейн, бутылка и кружка"', "seed = 11", f"physics_hz = {physics_hz}",
         f"gravity_m_s2 = [0.0, 0.0, {-G}]", "",
         "[environment]", "density_kg_m3 = 0.0", "viscosity_pa_s = 0.0", "wind_m_s = [0.0, 0.0, 0.0]", "",
-        "# Столешница 0.8 × 1.0 × 0.04 м, край у x = 0, верх на z = 0.",
-        "[[environment.collision]]", 'shape = { kind = "box", size_m = [0.8, 1.0, 0.04] }',
-        "pose = { position_m = [0.4, 0.0, -0.02] }", "friction = [0.4, 0.005, 0.0001]", "",
-        "[[environment.visual]]", 'shape = { kind = "box", size_m = [0.8, 1.0, 0.04] }',
-        "pose = { position_m = [0.4, 0.0, -0.02] }", f"rgba = {fmt(TABLE)}", "",
+        "# Столешница шириной 1 м, край у x = 0, верх на z = 0.",
+        "[[environment.collision]]", f'shape = {{ kind = "box", size_m = [{table_x}, 1.0, 0.04] }}',
+        f"pose = {{ position_m = [{table_x / 2}, 0.0, -0.02] }}", "friction = [0.4, 0.005, 0.0001]", "",
+        "[[environment.visual]]", f'shape = {{ kind = "box", size_m = [{table_x}, 1.0, 0.04] }}',
+        f"pose = {{ position_m = [{table_x / 2}, 0.0, -0.02] }}", f"rgba = {fmt(TABLE)}", "",
         "[[devices]]", 'name = "рука"', 'file = "device.toml"', "pose = { position_m = [0.0, 0.0, 0.0] }", "",
         "[[devices]]", 'name = "бутылка"', 'file = "bottle.toml"', f"pose = {{ position_m = [{bottle_at[0]}, {bottle_at[1]}, 0.0] }}", "",
-        "[[devices]]", 'name = "кружка"', 'file = "mug.toml"',
+        "[[devices]]", 'name = "кружка"', f'file = "{mug_file}"',
         f"pose = {{ position_m = [{mug_at[0]}, {mug_at[1]}, 0.0], rpy_deg = [0.0, 0.0, {mug_yaw}] }}", "",
+        "[[sensors]]", 'name = "верхняя-камера"', 'part = "intel-realsense-d405-depth"',
+        f"pose = {pose(OVERHEAD, [180.0, 0.0, 90.0])}", "",
         extra])
 
 
 def main():
-    files = [("device.toml", device()), ("bottle.toml", bottle()), ("mug.toml", mug())]
+    files = [("device.toml", device()), ("bottle.toml", bottle()), ("mug.toml", mug()),
+             ("mug-push.toml", mug(push=True))]
     files += [(f"world{'-' + k if k else ''}.toml", world(layout=k)) for k in LAYOUTS]
     for name, text in files:
         open(os.path.join(ROOT, name), "w").write(text)
