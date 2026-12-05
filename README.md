@@ -712,6 +712,33 @@ cargo run --offline -p sim-cli --bin sim-run -- --campaign devices/depth-campaig
 и полевой решатель, транзисторная модель МК и физический уровень Wi-Fi/BLE, новые классы
 сверх списка Д и полное перемножение факторов. [Границы §5](docs/HARDWARE_DEPTH_SPEC.md#5-границы-объёма).
 
+## Четвёртое ТЗ · готовность руки к проверке на железе
+
+Цель — довести налив «кента» (`devices/claude-arm-2`) до того, чтобы первая сборка проверяла модель, а не
+искала её ошибки. Числа, чем сверено и что осталось `NotAnalyzed` — в
+[READINESS_REPORT.md](docs/READINESS_REPORT.md), ТЗ — [READINESS_SPEC.md](docs/READINESS_SPEC.md).
+
+| Блок | Где | Итог |
+|---|---|---|
+| А · перенос на ПК | Linux x86_64, WSL2 | тесты, `cargo verify` 430/430, налив 3 × 7 как на маке |
+| Б · честный контроллер | `controller/src/{scale,pose_feedback}.rs`, `scatter.toml` | тара ATI в осях датчика, коррекция позы по энкодерам, без долива; разброс 72 налива — 69 годны, сочетание всех худших факторов — граница |
+| В.1 · ближняя дальность D405 | `sim-sense` `min_depth_m` | обход в контроллере убран |
+| В.2 · оптика материалов | `sim-world` `depth_optics`, `vision.rs` | ПЭТ, вода, глазурь; бутылка ищется по этикетке и плечикам |
+| В.3–5 · гибкость, тепло, вода | `tools/link_bending.py`, `run_thermal.sh`, `water.toml` | изгиб ≤ 0.16 мм у горла; 10 наливов подряд — обмотка запястья 34 °C; порог отрыва струи 0.30 м/с — вся вода мимо |
+| Г · поведение | `main.rs`, `world-{shift,right,far,unreachable,out-of-view,cut}.toml` | повторный и второй взгляд, другой подход, отказ, аварийная отсечка; вторая D405 над столом |
+| Д · отказы | `sim-task` `until_ns`, `controller_restart`, `acceptance-fault-series.toml` | питание, энкодер, шина, кадр, перезапуск — вердикты в отчёте |
+| Е · готовность | `devices/claude-arm-2/{MEASUREMENTS,BENCH,FIRST_POWER}.md`, `sim-reality` | реестр оценок, конвейер «замер → параметр → приёмка», синтетика ≤ 0.4 % |
+| Ж · хвосты третьего ТЗ | [DEPTH_BACKLOG.md](docs/DEPTH_BACKLOG.md) | 21 блокер, 3 закрыты; цепь №01 2.57× (порог 2.0×) |
+
+```sh
+cd devices/claude-arm-2
+../../target/debug/sim-run world.toml --task acceptance.toml --case налив --path плечо --json > run.json 2> run.log
+python3 tools/report.py run.json run.log
+bash tools/run_scatter.sh            # разброс экземпляра, 72 налива
+bash tools/run_scatter.sh --water    # чувствительность воды, 27 наливов
+bash tools/run_thermal.sh            # 10 наливов подряд с переносом тепла
+```
+
 ## Чего пока нет (честно)
 
 * **Расчётная прочность требует стенда.** При превышении предела `static_strength`
