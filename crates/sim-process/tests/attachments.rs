@@ -531,6 +531,7 @@ fn mujoco_weld_switch_preserves_common_motion_and_exposes_real_reaction() {
         efforts: vec![],
         drives: vec![],
         sensors: vec![],
+        depth_optics: Default::default(),
         simplifications: vec![],
     };
     let mut sim = world.open_contact_sim().unwrap();

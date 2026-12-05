@@ -396,7 +396,7 @@ fn cable_load_in_mujoco_changes_momentum_by_calculated_impulse() {
             <body name="a"><freejoint/><inertial pos="0 0 0" mass="2" diaginertia="1 1 1"/></body>
             <body name="b" pos="1.1 0 0"><freejoint/><inertial pos="0 0 0" mass="2" diaginertia="1 1 1"/></body>
           </worldbody></mujoco>"#.into(), bodies: vec![], joints: vec![], efforts: vec![], drives: vec![],
-        sensors: vec![], simplifications: vec![] };
+        sensors: vec![], depth_optics: Default::default(), simplifications: vec![] };
     let mut sim = world.open_contact_sim().unwrap();
     let mut model = cable(1, 1.0);
     let step = tick(
@@ -436,6 +436,7 @@ fn cable_contact_uses_engine_reaction_and_refuses_unresolved_pair() {
         efforts: vec![],
         drives: vec![],
         sensors: vec![],
+        depth_optics: Default::default(),
         simplifications: vec![],
     };
     let mut sim = world.open_contact_sim().unwrap();

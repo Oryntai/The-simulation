@@ -152,6 +152,9 @@ pub fn install(
             SensorKind::ColorCamera => Some(
                 "Цвет и освещение упрощены. Для положительного вывода по зрению требуется сверка с настоящей камерой.",
             ),
+            SensorKind::DepthCamera if world.depth_optics.values().any(sim_world::DepthOptics::is_active) => Some(
+                "Оптика материалов задана вероятностями дыр и ложных отсчётов. Для положительного вывода нужна сверка с настоящей камерой.",
+            ),
             SensorKind::DepthCamera => Some(
                 "Оптическая глубина идеальных поверхностей; не учтены свойства материала, рассеяние и систематика настоящей камеры.",
             ),
@@ -188,7 +191,8 @@ pub fn install(
             }
             if scene.is_none() {
                 scene = Some(Arc::new(
-                    Scene::new(&sim, color).map_err(|e| with_sensor(&sensor.name, e))?,
+                    Scene::new(&sim, color, &world.depth_optics)
+                        .map_err(|e| with_sensor(&sensor.name, e))?,
                 ));
             }
             let grid = Arc::new(Grid::new(camera.lens).map_err(|e| with_sensor(&sensor.name, e))?);
@@ -267,10 +271,11 @@ fn register(runtime: &mut Runtime, models: Vec<Prepared>) -> Result<Vec<SensorHa
                 None
             }
             Model::Camera(plan) => {
+                let seed = runtime.seed();
                 runtime.register_sensor(
                     &component,
                     rate,
-                    CameraSensor::new((*plan).clone(), signals[0].1),
+                    CameraSensor::new((*plan).clone(), signals[0].1, seed, &name),
                 )?;
                 Some(*plan)
             }

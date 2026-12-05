@@ -35,6 +35,7 @@ fn scene() -> CompiledWorld {
         }],
         drives: vec![],
         sensors: vec![],
+        depth_optics: Default::default(),
         simplifications: vec![],
     }
 }
@@ -736,6 +737,7 @@ mod platform_contract {
             }],
             drives: Vec::new(),
             sensors: Vec::new(),
+            depth_optics: Default::default(),
             simplifications: Vec::new(),
         }
     }

@@ -240,6 +240,7 @@ fn install(config: &str, assets: &Assets) -> Result<Runtime, String> {
         efforts: vec![],
         drives: vec![],
         sensors: vec![],
+        depth_optics: Default::default(),
         simplifications: vec![],
     })?;
     control::install(

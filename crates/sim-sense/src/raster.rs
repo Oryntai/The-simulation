@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, ops::Range};
 
 use nalgebra::{Matrix3, Point3};
 use sim_mujoco::{GeomKind, Sim, ffi};
+use sim_world::DepthOptics;
 
 use crate::optics::{Frame, Intrinsics, Pose, Vec3, checked, pose};
 use crate::vision::ObjectPose;
@@ -116,15 +117,50 @@ struct Geometry {
     color: [f64; 3],
     texture: Option<Texture>,
     surfaces: Vec<Surface>,
+    depth_optics: Option<OpticalMaterial>,
+}
+
+struct OpticalMaterial {
+    transparent_hole: f64,
+    through: f64,
+    glare_hole: f64,
+    glare_outlier: f64,
+    glare_cos: f64,
+    outlier_m: f64,
+}
+
+impl From<&DepthOptics> for OpticalMaterial {
+    fn from(optics: &DepthOptics) -> Self {
+        Self {
+            transparent_hole: optics.transparent_hole_probability.value,
+            through: optics.through_probability.value,
+            glare_hole: optics.glare_hole_probability.value,
+            glare_outlier: optics.glare_outlier_probability.value,
+            glare_cos: optics.glare_half_angle_deg.value.to_radians().cos(),
+            outlier_m: optics.outlier_abs_m.value,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Light {
+    Directional(Vec3),
+    Point(Vec3),
 }
 
 pub(crate) struct Scene {
     geometries: Vec<Geometry>,
     bodies: Vec<usize>,
+    light_sources: Vec<(usize, bool)>,
+    has_depth_optics: bool,
 }
 
 impl Scene {
-    pub fn new(sim: &Sim, color: bool) -> Result<Self, String> {
+    pub fn new(
+        sim: &Sim,
+        color: bool,
+        depth_optics: &BTreeMap<String, DepthOptics>,
+    ) -> Result<Self, String> {
         let mut geometries = Vec::new();
         let mut bodies = Vec::new();
         let mut anchors = BTreeMap::new();
@@ -194,6 +230,10 @@ impl Scene {
                 }
             }
             .frame()?;
+            let depth_optics = depth_optics
+                .get(&g.name)
+                .filter(|optics| optics.is_active())
+                .map(OpticalMaterial::from);
             geometries.push(Geometry {
                 id: u32::try_from(g.id).map_err(|_| "номер геометрии превышает u32")?,
                 name: g.name,
@@ -209,9 +249,72 @@ impl Scene {
                     None
                 },
                 surfaces,
+                depth_optics,
             });
         }
-        Ok(Self { geometries, bodies })
+        let has_depth_optics = geometries.iter().any(|g| g.depth_optics.is_some());
+        let mut light_sources = Vec::new();
+        if geometries.iter().any(|g| {
+            g.depth_optics
+                .as_ref()
+                .is_some_and(|o| o.glare_hole + o.glare_outlier > 0.0)
+        }) {
+            use ffi::mjtLightType::{mjLIGHT_DIRECTIONAL, mjLIGHT_POINT, mjLIGHT_SPOT};
+            let model = sim.model();
+            for i in 0..model.nlight as usize {
+                // Тип и активность заданы массивами этой же модели MuJoCo.
+                let (kind, active) =
+                    unsafe { (*model.light_type.add(i), *model.light_active.add(i)) };
+                if active
+                    && [mjLIGHT_DIRECTIONAL, mjLIGHT_POINT, mjLIGHT_SPOT]
+                        .iter()
+                        .any(|&light| light as i32 == kind)
+                {
+                    light_sources.push((i, kind == mjLIGHT_DIRECTIONAL as i32));
+                }
+            }
+        }
+        Ok(Self {
+            geometries,
+            bodies,
+            light_sources,
+            has_depth_optics,
+        })
+    }
+
+    pub fn has_depth_optics(&self) -> bool {
+        self.has_depth_optics
+    }
+
+    pub fn light_state(&self, sim: &Sim) -> Vec<Vec3> {
+        let data = sim.data();
+        self.light_sources
+            .iter()
+            .map(|&(id, directional)| {
+                let values = if directional {
+                    data.light_xdir
+                } else {
+                    data.light_xpos
+                };
+                // Индексы взяты из той же модели, что и данные текущего такта.
+                Vec3::from(unsafe { *values.cast::<[f64; 3]>().add(id) })
+            })
+            .collect()
+    }
+
+    pub fn view_lights(&self, state: &[Vec3], camera: &Frame) -> Vec<Light> {
+        let view = camera.inverse();
+        self.light_sources
+            .iter()
+            .zip(state)
+            .filter_map(|(&(_, directional), value)| {
+                if directional {
+                    view.transform_vector(value).try_normalize(0.0).map(Light::Directional)
+                } else {
+                    Some(Light::Point(view.transform_point(&Point3::from(*value)).coords))
+                }
+            })
+            .collect()
     }
 
     pub fn frames(&self, sim: &Sim) -> Result<Vec<Frame>, String> {
@@ -403,6 +506,11 @@ pub(crate) struct Grid {
     rows: Vec<Vec<Tile>>,
 }
 
+pub(crate) struct OpticalSample<'a> {
+    pub rolls: &'a [f64],
+    pub lights: &'a [Light],
+}
+
 impl Grid {
     pub fn new(lens: Intrinsics) -> Result<Self, String> {
         // Верхний предел одного z-буфера — 512 МиБ, включая растр DCI 4K.
@@ -457,13 +565,43 @@ impl Grid {
         ambient: Option<f64>,
         offset: [f64; 2],
     ) -> Result<Vec<Pixel>, String> {
+        self.draw_pixels::<false>(rows, geometry, band, ambient, offset, None)
+    }
+
+    pub fn draw_optical_depth(
+        &self,
+        rows: Range<usize>,
+        geometry: &[Primitive<'_>],
+        band: (f64, f64),
+        sample: OpticalSample<'_>,
+    ) -> Result<Vec<Pixel>, String> {
+        self.draw_pixels::<true>(rows, geometry, band, None, [0.5; 2], Some(sample))
+    }
+
+    fn draw_pixels<const OPTICAL: bool>(
+        &self,
+        rows: Range<usize>,
+        geometry: &[Primitive<'_>],
+        band: (f64, f64),
+        ambient: Option<f64>,
+        offset: [f64; 2],
+        sample: Option<OpticalSample<'_>>,
+    ) -> Result<Vec<Pixel>, String> {
         let width = self.lens.width as usize;
         let mut buffer = Vec::new();
         buffer
             .try_reserve_exact(width * rows.len())
             .map_err(|_| "не удалось выделить буфер растеризации")?;
         buffer.resize(width * rows.len(), Pixel::default());
+        let mut optical_hits = if OPTICAL {
+            vec![None; width]
+        } else {
+            Vec::new()
+        };
         for (y, scan) in rows.zip(buffer.chunks_exact_mut(width)) {
+            if OPTICAL {
+                optical_hits.fill(None);
+            }
             let custom;
             let tiles = if offset == [0.5; 2] {
                 &self.rows[y]
@@ -491,6 +629,9 @@ impl Grid {
                         {
                             pixel.depth = depth;
                             pixel.id = Some(g.material.id);
+                            if OPTICAL {
+                                optical_hits[tile.x + i] = g.material.depth_optics.as_ref().map(|_| g);
+                            }
                             if let Some(ambient) = ambient {
                                 let point = g.eye + depth * d;
                                 let n = g.surface.normal(point);
@@ -510,8 +651,124 @@ impl Grid {
                     }
                 }
             }
+            if OPTICAL && let Some(sample) = &sample {
+                for tile in tiles {
+                    for (i, &ray) in tile.rays.iter().enumerate() {
+                        let x = tile.x + i;
+                        if let Some(first) = optical_hits[x] {
+                            let pixel = &mut scan[x];
+                            *pixel = optical_depth(
+                                first,
+                                pixel.depth,
+                                ray,
+                                geometry,
+                                band.1,
+                                sample.rolls[y * width + x],
+                                sample.lights,
+                            );
+                        }
+                    }
+                }
+            }
         }
         Ok(buffer)
+    }
+}
+
+fn optical_depth<'a>(
+    mut hit: &'a Primitive<'a>,
+    mut depth: f64,
+    ray: [f64; 2],
+    geometry: &'a [Primitive<'a>],
+    far: f64,
+    mut roll: f64,
+    lights: &[Light],
+) -> Pixel {
+    const MAX_TRANSMITTED_GEOMS: usize = 4;
+    let mut passed = [0; MAX_TRANSMITTED_GEOMS];
+    let camera_ray = Vec3::new(ray[0], ray[1], 1.0);
+    let mut count = 0;
+    while let Some(o) = &hit.material.depth_optics {
+        if roll < o.transparent_hole {
+            return Pixel::default();
+        }
+        let through_end = o.transparent_hole + o.through;
+        if roll >= through_end {
+            // После выбора собственной поверхности блик использует остаток того же интервала.
+            let glare_roll = ((roll - through_end) / (1.0 - through_end)).min(1.0_f64.next_down());
+            let glare_end = o.glare_hole + o.glare_outlier;
+            if glare_roll < glare_end && hit.in_glare(camera_ray, depth, o.glare_cos, lights) {
+                if glare_roll < o.glare_hole {
+                    return Pixel::default();
+                }
+                let sign = if glare_roll - o.glare_hole < o.glare_outlier * 0.5 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                depth += sign * o.outlier_m;
+            }
+            break;
+        }
+
+        if count == passed.len() {
+            return Pixel::default();
+        }
+        passed[count] = hit.material.id;
+        count += 1;
+        let near = depth.next_up();
+        let mut next = None;
+        let mut limit = far;
+        for candidate in geometry {
+            if candidate.bounds.contains(ray)
+                && !passed[..count].contains(&candidate.material.id)
+                && let Some(z) = candidate.surface.intersect(
+                    candidate.eye,
+                    candidate.rotation * camera_ray,
+                    near,
+                    limit,
+                )
+                && (next.is_none() || z < limit)
+            {
+                next = Some(candidate);
+                limit = z;
+            }
+        }
+        let Some(candidate) = next else {
+            return Pixel::default();
+        };
+        hit = candidate;
+        depth = limit;
+        // Та же случайная величина, условно равномерная на интервале прохода.
+        roll = ((roll - o.transparent_hole) / o.through).min(1.0_f64.next_down());
+    }
+    Pixel {
+        id: Some(hit.material.id),
+        depth,
+        ..Pixel::default()
+    }
+}
+
+impl Primitive<'_> {
+    fn in_glare(&self, ray: Vec3, depth: f64, cos: f64, lights: &[Light]) -> bool {
+        let d = self.rotation * ray;
+        let normal = self.surface.normal(self.eye + depth * d);
+        let to_camera = -d.normalize();
+        let alignment = |to_light: Vec3| {
+            // Скалярное произведение отражённого единичного луча и направления на камеру.
+            let reflected = 2.0 * to_light.dot(&normal) * normal - to_light;
+            reflected.dot(&to_camera).clamp(-1.0, 1.0) >= cos
+        };
+        if lights.is_empty() {
+            // В мире без источников свет идёт из оптического центра камеры.
+            return alignment(to_camera);
+        }
+        lights.iter().any(|light| match light {
+            Light::Directional(d) => alignment(self.rotation * -d),
+            Light::Point(p) => (p - depth * ray)
+                .try_normalize(0.0)
+                .is_some_and(|d| alignment(self.rotation * d)),
+        })
     }
 }
 

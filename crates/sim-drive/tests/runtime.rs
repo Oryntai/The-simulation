@@ -145,6 +145,7 @@ fn world(part: &str, kind: CompiledJointKind, armature: f64) -> CompiledWorld {
             params: BTreeMap::new(),
         }],
         sensors: vec![],
+        depth_optics: Default::default(),
         simplifications: vec![],
     }
 }

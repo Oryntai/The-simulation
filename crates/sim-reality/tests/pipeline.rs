@@ -90,6 +90,7 @@ fn block() -> CompiledWorld {
         bodies: Vec::new(),
         drives: Vec::new(),
         sensors: Vec::new(),
+        depth_optics: Default::default(),
         simplifications: Vec::new(),
     }
 }

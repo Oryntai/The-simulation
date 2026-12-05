@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 use sim_signal::Rate;
 
+use crate::DepthOptics;
+
 /// Откуда взято число. Оценка не закрывает опасность.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Provenance {
@@ -116,5 +118,7 @@ pub struct CompiledWorld {
     pub efforts: Vec<EffortChannel>,
     pub drives: Vec<CompiledDrive>,
     pub sensors: Vec<CompiledSensor>,
+    /// Параметры камеры глубины по полному имени визуального геома в MJCF.
+    pub depth_optics: BTreeMap<String, DepthOptics>,
     pub simplifications: Vec<Simplification>,
 }

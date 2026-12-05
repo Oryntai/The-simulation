@@ -732,6 +732,7 @@ fn world(rate: Rate, scene: &str) -> CompiledWorld {
         efforts: vec![],
         drives: vec![],
         sensors: vec![],
+        depth_optics: Default::default(),
         simplifications: vec![],
     }
 }

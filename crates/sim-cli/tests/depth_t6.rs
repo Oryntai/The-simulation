@@ -655,6 +655,7 @@ fn run_reset(
         efforts: vec![],
         drives: vec![],
         sensors: vec![],
+        depth_optics: Default::default(),
         simplifications: vec![],
     })
     .unwrap();

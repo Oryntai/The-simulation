@@ -351,6 +351,7 @@ struct Compiler {
     efforts: Vec<EffortChannel>,
     drives: Vec<CompiledDrive>,
     sensors: Vec<CompiledSensor>,
+    depth_optics: BTreeMap<String, DepthOptics>,
     simplifications: Vec<Simplification>,
     mounts: BTreeMap<String, MountSite>,
     equality_names: BTreeSet<String>,
@@ -462,7 +463,20 @@ impl Compiler {
         });
     }
 
-    fn write_geom(&mut self, g: &Geom<'_>, name: &str, mode: GeomMode, density: Option<f64>) {
+    fn write_geom(
+        &mut self,
+        g: &Geom<'_>,
+        name: &str,
+        mode: GeomMode,
+        density: Option<f64>,
+    ) -> Result<(), String> {
+        if let Some(optics) = &g.data.depth_optics {
+            if mode != GeomMode::Visual {
+                return Err(format!("{name}.depth_optics: допустимо только для visual"));
+            }
+            field(optics.validate(), format_args!("{name}.depth_optics"))?;
+            self.depth_optics.insert(name.into(), optics.clone());
+        }
         let mut size = String::new();
         let mut mesh_name = String::new();
         let kind = match &g.data.shape {
@@ -574,6 +588,7 @@ impl Compiler {
             .map(|(name, value)| (*name, value.as_str()))
             .collect();
         self.space.tag("geom", &refs, true);
+        Ok(())
     }
 
     fn geoms<'a>(list: &'a [Geometry], base: &Path, path: &str) -> Result<Vec<Geom<'a>>, String> {
@@ -676,10 +691,10 @@ impl Compiler {
                     "Интеграл объёма сетки предполагает отсутствие самопересечений",
                 );
             }
-            self.write_geom(g, &name, GeomMode::Collision, density);
+            self.write_geom(g, &name, GeomMode::Collision, density)?;
         }
         for (i, g) in visual.iter().enumerate() {
-            self.write_geom(g, &format!("{name}/visual/{i}"), GeomMode::Visual, None);
+            self.write_geom(g, &format!("{name}/visual/{i}"), GeomMode::Visual, None)?;
         }
         if let Mass::Volumes { material, .. } = mass {
             for (i, g) in volumes.iter().enumerate() {
@@ -691,7 +706,7 @@ impl Compiler {
                     );
                 }
                 let density = g.data.material.as_ref().unwrap_or(material).density_kg_m3;
-                self.write_geom(g, &name, GeomMode::Inertial, Some(density));
+                self.write_geom(g, &name, GeomMode::Inertial, Some(density))?;
             }
         }
         Ok(())
@@ -1552,7 +1567,7 @@ fn compile(
     ] {
         let geoms = Compiler::geoms(geoms, base(path), &format!("environment.{group}"))?;
         for (i, g) in geoms.iter().enumerate() {
-            c.write_geom(g, &format!("environment/{group}/{i}"), mode, None);
+            c.write_geom(g, &format!("environment/{group}/{i}"), mode, None)?;
         }
     }
     if env.density_kg_m3 > 0.0 || env.viscosity_pa_s > 0.0 {
@@ -1716,6 +1731,7 @@ fn compile(
         efforts: c.efforts,
         drives: c.drives,
         sensors: c.sensors,
+        depth_optics: c.depth_optics,
         simplifications: c.simplifications,
     };
     let complete = crate::verify::check_bodies(&sim, &out).map_err(|e| format!("mjcf: {e}"))?;

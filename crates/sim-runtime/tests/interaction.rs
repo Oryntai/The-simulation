@@ -72,6 +72,7 @@ fn world(collides: bool) -> CompiledWorld {
             .into(),
         drives: vec![],
         sensors: vec![],
+        depth_optics: Default::default(),
         simplifications: vec![],
     }
 }

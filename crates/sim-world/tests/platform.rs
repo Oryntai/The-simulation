@@ -106,6 +106,85 @@ fn joint(sim: &Sim, name: &str) -> sim_mujoco::JointInfo {
     sim.joints().into_iter().find(|j| j.name == name).unwrap()
 }
 
+const DEPTH_OPTICS_TOML: &str = r#"
+shape = { kind = "box", size_m = [0.1, 0.1, 0.02] }
+pose = { position_m = [0.0, 0.0, 1.0] }
+
+[depth_optics]
+transparent_hole_probability = { value = 0.2, provenance = "estimate", source = "синтетический стенд" }
+through_probability = { value = 0.3, provenance = "estimate", source = "синтетический стенд" }
+glare_hole_probability = { value = 0.1, provenance = "measured", source = "синтетический стенд" }
+glare_outlier_probability = { value = 0.1, provenance = "measured", source = "синтетический стенд" }
+glare_half_angle_deg = { value = 5.0, provenance = "estimate", source = "синтетический стенд" }
+outlier_abs_m = { value = 0.02, provenance = "estimate", source = "синтетический стенд" }
+"#;
+
+#[test]
+fn depth_optics_from_toml_is_keyed_by_visual_geom_names_without_changing_mjcf() {
+    let world_toml = format!(r#"
+format = 3
+name = "Стенд"
+seed = 1
+physics_hz = 1000
+gravity_m_s2 = [0.0, 0.0, 0.0]
+[environment]
+density_kg_m3 = 0.0
+viscosity_pa_s = 0.0
+wind_m_s = [0.0, 0.0, 0.0]
+[[devices]]
+name = "стенд"
+file = "слой.toml"
+[[environment.visual]]
+{}"#, DEPTH_OPTICS_TOML.replace("[depth_optics]", "[environment.visual.depth_optics]"));
+    let device_toml = format!(r#"
+format = 3
+name = "Слой"
+[[links]]
+name = "слой"
+joint = {{ kind = "fixed" }}
+mass = {{ kind = "explicit", mass_kg = 1.0, com_m = [0.0, 0.0, 0.0], inertia_kg_m2 = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0], provenance = {{ estimate = "стенд" }} }}
+[[links.visual]]
+{}"#, DEPTH_OPTICS_TOML.replace("[depth_optics]", "[links.visual.depth_optics]"));
+    let mut w = parse_world(Path::new("мир.toml"), &world_toml).unwrap();
+    let mut d = parse_device(Path::new("слой.toml"), &device_toml).unwrap();
+    let compiled = compile(&w, d.clone()).unwrap();
+    w.environment.visual[0].depth_optics = None;
+    d.links[0].visual[0].depth_optics = None;
+    let baseline = compile(&w, d).unwrap();
+    assert_eq!(compiled.mjcf, baseline.mjcf);
+    assert_eq!(
+        compiled.depth_optics.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["environment/visual/0", "стенд/слой/visual/0"],
+    );
+    let optics = &compiled.depth_optics["стенд/слой/visual/0"];
+    assert_eq!(optics.transparent_hole_probability.source, "синтетический стенд");
+    assert_eq!(optics.glare_hole_probability.provenance, DepthOpticsProvenance::Measured);
+}
+
+#[test]
+fn invalid_depth_optics_identifies_geom_and_field() {
+    let mut w = world();
+    let d = device(vec![link("слой", JointType::Fixed, None)]);
+    for (old, bad, field) in [
+        ("value = 0.2", "value = -0.01", "transparent_hole_probability.value"),
+        ("value = 0.3", "value = 1.1", "through_probability.value"),
+        ("value = 0.3", "value = 0.9", "transparent_hole_probability + through_probability"),
+        ("value = 0.1", "value = 0.6", "glare_hole_probability + glare_outlier_probability"),
+        ("value = 5.0", "value = 91.0", "glare_half_angle_deg.value"),
+        ("value = 0.02", "value = inf", "outlier_abs_m.value"),
+        ("синтетический стенд", " ", "transparent_hole_probability.source"),
+    ] {
+        w.environment.visual = vec![toml::from_str(&DEPTH_OPTICS_TOML.replace(old, bad)).unwrap()];
+        let err = compile(&w, d.clone()).unwrap_err();
+        assert!(err.contains("environment/visual/0.depth_optics") && err.contains(field), "{err}");
+    }
+    let mut l = d.links[0].clone();
+    l.collision.push(toml::from_str(DEPTH_OPTICS_TOML).unwrap());
+    w.environment.visual.clear();
+    let err = compile(&w, device(vec![l])).unwrap_err();
+    assert!(err.contains("collision/0.depth_optics") && err.contains("только для visual"), "{err}");
+}
+
 #[test]
 fn chain_slide_hinge_ball_uses_si_and_agrees_with_second_engine() {
     let mut w = world();

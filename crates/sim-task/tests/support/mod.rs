@@ -88,6 +88,7 @@ pub fn world(part: &str) -> CompiledWorld {
             dof: 0,
         }],
         sensors: vec![],
+        depth_optics: Default::default(),
         simplifications: vec![],
     }
 }

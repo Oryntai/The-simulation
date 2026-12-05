@@ -171,6 +171,7 @@ fn runtime_with_response(
             .into_iter()
             .collect(),
         sensors: vec![],
+        depth_optics: Default::default(),
         simplifications: vec![],
         joints: AXES
             .into_iter()

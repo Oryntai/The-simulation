@@ -176,6 +176,7 @@ fn unloaded(sag: bool) -> Runtime {
         efforts: vec![],
         drives: vec![],
         sensors: vec![],
+        depth_optics: Default::default(),
         simplifications: vec![],
     })
     .unwrap();

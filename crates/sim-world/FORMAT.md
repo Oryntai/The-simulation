@@ -100,6 +100,25 @@ shape = { kind = "box", size_m = [0.1, 0.1, 0.1] }
 - `strength_section` выделяет постоянное прямоугольное или круглое сечение в
   заданном направлении. Сетка и форма с переменным сечением дают `NotAnalyzed`.
 
+У элемента `[[links.visual]]`, `[[environment.visual]]` или `[[objects.visual]]`
+можно задать блок `depth_optics`. Все шесть параметров содержат число, тип
+происхождения и непустой источник. Пример с условными значениями для звена.
+
+```toml
+[links.visual.depth_optics]
+transparent_hole_probability = { value = 0.2, provenance = "estimate", source = "условный стенд" }
+through_probability = { value = 0.5, provenance = "estimate", source = "условный стенд" }
+glare_hole_probability = { value = 0.1, provenance = "estimate", source = "условный стенд" }
+glare_outlier_probability = { value = 0.2, provenance = "estimate", source = "условный стенд" }
+glare_half_angle_deg = { value = 12.0, provenance = "estimate", source = "условный стенд" }
+outlier_abs_m = { value = 0.03, provenance = "estimate", source = "условный стенд" }
+```
+
+Вероятности лежат в `[0, 1]`. Сумма каждой пары (дыра и проход, дыра от
+блика и выброс) не превышает 1. Полуугол лежит в `[0, 90]` градусов,
+модуль выброса конечен и неотрицателен. Параметры передаются по имени
+геома и применяются к [кадру глубины](../sim-sense/FORMAT.md#оптика-и-время).
+
 ## Импорт и сверка
 
 - URDF импортирует звенья, инерции, обычные соединения, простую геометрию и цвет.

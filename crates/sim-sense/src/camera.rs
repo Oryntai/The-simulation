@@ -7,9 +7,9 @@ use nalgebra::Translation3;
 use sim_runtime::{ObservationOut, Sensor, Truth};
 use sim_signal::{ImageFrame, PixelFormat, Rate, Rng, SignalId, Time};
 
-use crate::optics::{Frame, checked, pose};
+use crate::optics::{Frame, Vec3, checked, pose};
 use crate::pipeline::{self, Drift, SampleMode};
-use crate::raster::{Grid, Pixel, Scene};
+use crate::raster::{Grid, OpticalSample, Pixel, Scene};
 use crate::scalar::Mount;
 use crate::settings::{CameraMode, CameraSettings, Settings, add_time};
 use crate::vision::FrameTruth;
@@ -29,6 +29,7 @@ struct WorldAt {
     time: Time,
     mount_base: Frame,
     bodies: Vec<Frame>,
+    lights: Vec<Vec3>,
 }
 
 #[derive(Clone)]
@@ -58,6 +59,7 @@ impl Timeline {
             time: now,
             mount_base: self.plan.mount.base_frame(truth.engine())?,
             bodies: self.plan.scene.frames(truth.engine())?,
+            lights: self.plan.scene.light_state(truth.engine()),
         };
         self.next_step = self
             .next_step
@@ -136,6 +138,12 @@ impl Timeline {
                         .zip(&frame.bodies)
                         .map(|(a, b)| interpolate(a, b))
                         .collect::<Result<_, _>>()?,
+                    lights: left
+                        .lights
+                        .iter()
+                        .zip(&frame.lights)
+                        .map(|(a, b)| a.lerp(b, fraction))
+                        .collect(),
                 }));
             }
         }
@@ -167,6 +175,7 @@ impl Timeline {
         rows: Range<usize>,
         ambient: Option<f64>,
         spatial: u32,
+        optical_rolls: Option<&[f64]>,
     ) -> Result<Vec<Pixel>, String> {
         let frame = self.at(time)?;
         let band = (self.plan.camera.near, self.plan.camera.far);
@@ -176,6 +185,15 @@ impl Timeline {
             .scene
             .prepare(&camera, &frame.bodies, band.0, band.1)?;
         let grid = &self.plan.grid;
+        if let Some(rolls) = optical_rolls {
+            let lights = self.plan.scene.view_lights(&frame.lights, &camera);
+            return grid.draw_optical_depth(
+                rows,
+                &geometry,
+                band,
+                OpticalSample { rolls, lights: &lights },
+            );
+        }
         if spatial == 1 {
             return grid.draw(rows, &geometry, band, ambient, [0.5; 2]);
         }
@@ -212,7 +230,7 @@ impl Timeline {
                 Time(self.plan.camera.exposure.0 / 2),
             )?;
             row_times.extend(std::iter::repeat_n(center, rows.len()));
-            for pixel in self.draw(center, rows, None, 1)? {
+            for pixel in self.draw(center, rows, None, 1, None)? {
                 depth.push(pixel.id.map(|_| pixel.depth));
                 ids.push(pixel.id);
             }
@@ -235,7 +253,12 @@ impl Timeline {
         })
     }
 
-    fn exposed(&self, start: Time, rows: Range<usize>) -> Result<Vec<Pixel>, String> {
+    fn exposed(
+        &self,
+        start: Time,
+        rows: Range<usize>,
+        optical_rolls: Option<&[f64]>,
+    ) -> Result<Vec<Pixel>, String> {
         let c = &self.plan.camera;
         let (ambient, spatial) = match c.mode {
             CameraMode::Color {
@@ -250,6 +273,7 @@ impl Timeline {
                 rows,
                 ambient,
                 spatial,
+                optical_rolls,
             );
         }
 
@@ -267,6 +291,7 @@ impl Timeline {
                 rows.clone(),
                 ambient,
                 spatial,
+                optical_rolls,
             )?;
             for (out, sample) in result.iter_mut().zip(pixels) {
                 if k == 0 {
@@ -291,16 +316,21 @@ pub(crate) struct CameraSensor {
     timeline: Timeline,
     signal: SignalId,
     drift: Drift,
+    optical_rng: Option<Rng>,
     previous: Time,
     last: Option<(Time, Arc<[u8]>)>,
 }
 
 impl CameraSensor {
-    pub fn new(plan: CameraPlan, signal: SignalId) -> Self {
+    pub fn new(plan: CameraPlan, signal: SignalId, seed: u64, name: &str) -> Self {
+        let optical_rng = (matches!(plan.camera.mode, CameraMode::Depth { .. })
+            && plan.scene.has_depth_optics())
+            .then(|| Rng::stream(seed, &format!("оптика глубины/{name}")));
         Self {
             timeline: Timeline::new(plan),
             signal,
             drift: Drift::default(),
+            optical_rng,
             previous: Time::ZERO,
             last: None,
         }
@@ -319,6 +349,13 @@ impl CameraSensor {
         let drift = self.drift.advance(p, captured.as_secs(), dt, rng)?;
         self.previous = captured;
         let lens = plan.camera.lens;
+        // Один порог на пиксель кадра, общий для всех проб экспозиции.
+        // Поток включает каждый кадр по расписанию, в том числе пропущенный.
+        let optical_rolls = self.optical_rng.as_mut().map(|optical_rng| {
+            (0..lens.width as usize * lens.height as usize)
+                .map(|_| optical_rng.uniform())
+                .collect::<Vec<_>>()
+        });
         let format = match plan.camera.mode {
             CameraMode::Color { .. } => PixelFormat::Rgb8,
             CameraMode::Depth { .. } => PixelFormat::DepthMm16,
@@ -331,7 +368,7 @@ impl CameraSensor {
                 let mut data = Vec::new();
                 for (rows, offset) in self.timeline.bands() {
                     let start = add_time(captured, offset)?;
-                    for pixel in self.timeline.exposed(start, rows)? {
+                    for pixel in self.timeline.exposed(start, rows, optical_rolls.as_deref())? {
                         let shifted = mode == SampleMode::Shifted;
                         match plan.camera.mode {
                             CameraMode::Color { .. } => {

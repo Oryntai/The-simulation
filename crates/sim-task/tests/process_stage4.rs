@@ -800,6 +800,7 @@ fn удержание_без_решателя_и_исключение_конта
                 efforts: vec![],
                 drives: vec![],
                 sensors: vec![],
+                depth_optics: Default::default(),
                 simplifications: vec![],
             };
             let mut rt = Runtime::load(compiled)?;

@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use sim_runtime::{LogKind, Runtime, Status};
 use sim_sense::{Parameter, SensorCatalog, SensorKind, SensorSpec, SourceKind, SourcedNumber};
 use sim_signal::{Rate, SignalId, Time};
-use sim_world::{CompiledJoint, CompiledJointKind, CompiledSensor, CompiledWorld, EffortChannel};
+use sim_world::{
+    CompiledJoint, CompiledJointKind, CompiledSensor, CompiledWorld, DepthOptics,
+    DepthOpticsParameter, DepthOpticsProvenance, EffortChannel,
+};
 
 pub struct CatalogDir(PathBuf);
 
@@ -156,7 +159,29 @@ pub fn world(geometry: &str, gravity: &str, sensors: Vec<CompiledSensor>) -> Com
         efforts: vec![],
         drives: vec![],
         sensors,
+        depth_optics: Default::default(),
         simplifications: vec![],
+    }
+}
+
+pub fn depth_optics(
+    transparent_hole: f64,
+    through: f64,
+    glare_hole: f64,
+    glare_outlier: f64,
+) -> DepthOptics {
+    let parameter = |value| DepthOpticsParameter {
+        value,
+        provenance: DepthOpticsProvenance::Measured,
+        source: "Условие синтетического теста".into(),
+    };
+    DepthOptics {
+        transparent_hole_probability: parameter(transparent_hole),
+        through_probability: parameter(through),
+        glare_hole_probability: parameter(glare_hole),
+        glare_outlier_probability: parameter(glare_outlier),
+        glare_half_angle_deg: parameter(5.0),
+        outlier_abs_m: parameter(0.1),
     }
 }
 

@@ -7,7 +7,7 @@ use sim_sense::{FrameTruthReader, SensorKind, install};
 use sim_signal::{Command, ImageFrame, Rng, Time};
 use sim_world::{CompiledJointKind, CompiledSensor, CompiledWorld};
 
-use common::{CatalogDir, SLIDE, effort, near, run, sensor, world};
+use common::{CatalogDir, SLIDE, depth_optics, effort, near, run, sensor, world};
 
 fn scene(geometry: &str, sensors: Vec<CompiledSensor>) -> CompiledWorld {
     let mut scene = world(&format!("{SLIDE}{geometry}"), "0 0 0", sensors);
@@ -427,4 +427,62 @@ fn rasterizes_simple_320_by_240_scene_in_tens_of_milliseconds() {
         median.as_secs_f64() * 1000.0
     );
     assert!(median.as_millis() < 90);
+}
+
+#[test]
+#[ignore = "ручной замер времени кадра"]
+fn depth_frame_benchmark() {
+    let dir = CatalogDir::new("скорость глубины");
+    dir.add(
+        "camera",
+        SensorKind::DepthCamera,
+        &[
+            ("width", 424.0),
+            ("height", 240.0),
+            ("fx", 280.0),
+            ("fy", 280.0),
+            ("cx", 212.0),
+            ("cy", 120.0),
+            ("exposure_s", 0.004),
+            ("exposure_samples", 2.0),
+        ],
+    );
+    let mut world = world(
+        r#"<geom name="фон" type="plane" size="5 5 .1" pos="0 0 4"/>
+           <geom name="слой" type="box" size=".9 .65 .01" pos="-.5 0 2"/>
+           <geom name="глянец" type="sphere" size=".55" pos=".75 0 2.5"/>"#,
+        "0 0 0",
+        vec![sensor("кадр", "camera")],
+    );
+    let catalog = dir.catalog();
+    let measure = |world: &CompiledWorld, name: &str| {
+        let mut rt = Runtime::load(world.clone()).unwrap();
+        let id = install(&mut rt, world, &catalog).unwrap()[0]
+            .signal("depth")
+            .unwrap();
+        let mut times = Vec::new();
+        for i in 0..36 {
+            let before = Instant::now();
+            run(&mut rt, (i * 10 + 4) as f64 / 1000.0);
+            let elapsed = before.elapsed();
+            let obs = rt.observe();
+            let frame = obs.frame(id).unwrap();
+            assert_eq!(frame.captured, Time(i * 10_000_000));
+            assert!(frame.valid);
+            if i >= 5 {
+                times.push(elapsed);
+            }
+        }
+        times.sort_unstable();
+        eprintln!(
+            "424×240, 2 пробы, {name}, медиана 31 кадра: {:.3} мс",
+            times[times.len() / 2].as_secs_f64() * 1000.0,
+        );
+    };
+    measure(&world, "без оптики");
+    world.depth_optics.insert("слой".into(), depth_optics(0.2, 0.5, 0.0, 0.0));
+    let mut glossy = depth_optics(0.0, 0.0, 0.2, 0.4);
+    glossy.glare_half_angle_deg.value = 20.0;
+    world.depth_optics.insert("глянец".into(), glossy);
+    measure(&world, "с оптикой");
 }

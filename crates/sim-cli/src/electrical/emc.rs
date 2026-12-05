@@ -846,6 +846,7 @@ intervals = [{{ end_ns = {end_ns}, delta_v = [{delta}, {delta}, {delta}] }}]
             efforts: vec![],
             drives: vec![],
             sensors: vec![],
+            depth_optics: Default::default(),
             simplifications: vec![],
         })
         .unwrap();

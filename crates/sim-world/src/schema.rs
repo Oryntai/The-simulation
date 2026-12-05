@@ -276,6 +276,79 @@ pub struct Material {
     pub provenance: Provenance,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepthOpticsProvenance {
+    Datasheet,
+    Vendor,
+    Paper,
+    Measured,
+    Derived,
+    Estimate,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepthOpticsParameter {
+    pub value: f64,
+    pub provenance: DepthOpticsProvenance,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepthOptics {
+    pub transparent_hole_probability: DepthOpticsParameter,
+    pub through_probability: DepthOpticsParameter,
+    pub glare_hole_probability: DepthOpticsParameter,
+    pub glare_outlier_probability: DepthOpticsParameter,
+    pub glare_half_angle_deg: DepthOpticsParameter,
+    pub outlier_abs_m: DepthOpticsParameter,
+}
+
+impl DepthOptics {
+    pub fn is_active(&self) -> bool {
+        self.transparent_hole_probability.value > 0.0
+            || self.through_probability.value > 0.0
+            || self.glare_hole_probability.value > 0.0
+            || self.glare_outlier_probability.value > 0.0
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        for (name, parameter, max) in [
+            ("transparent_hole_probability", &self.transparent_hole_probability, 1.0),
+            ("through_probability", &self.through_probability, 1.0),
+            ("glare_hole_probability", &self.glare_hole_probability, 1.0),
+            ("glare_outlier_probability", &self.glare_outlier_probability, 1.0),
+            ("glare_half_angle_deg", &self.glare_half_angle_deg, 90.0),
+            ("outlier_abs_m", &self.outlier_abs_m, f64::MAX),
+        ] {
+            if !(0.0..=max).contains(&parameter.value) {
+                let range = if max == f64::MAX {
+                    "конечное неотрицательное число".into()
+                } else {
+                    format!("число в диапазоне [0, {max}]")
+                };
+                return Err(format!("{name}.value: ожидается {range}"));
+            }
+            if parameter.source.trim().is_empty() {
+                return Err(format!("{name}.source: требуется непустой источник"));
+            }
+        }
+        for (name, sum) in [
+            ("transparent_hole_probability + through_probability",
+             self.transparent_hole_probability.value + self.through_probability.value),
+            ("glare_hole_probability + glare_outlier_probability",
+             self.glare_hole_probability.value + self.glare_outlier_probability.value),
+        ] {
+            if sum > 1.0 {
+                return Err(format!("{name}: сумма вероятностей превышает 1"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Geometry {
@@ -290,6 +363,8 @@ pub struct Geometry {
     /// Масса данного объёма переопределяет плотность при выводе инерции.
     pub explicit_mass: Option<VolumeMass>,
     pub rgba: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_optics: Option<DepthOptics>,
 }
 
 impl Geometry {
@@ -303,6 +378,7 @@ impl Geometry {
             contact_mask: None,
             explicit_mass: None,
             rgba: None,
+            depth_optics: None,
         }
     }
 }
