@@ -110,8 +110,9 @@ impl Geometry {
         (p, r)
     }
 
-    fn within(&self, q: &[f64; 6]) -> bool {
-        q.iter().zip(self.limits_deg).all(|(v, [lo, hi])| (lo.to_radians() - 1e-9..=hi.to_radians() + 1e-9).contains(v))
+    pub fn joint_within(&self, joint: usize, angle: f64) -> bool {
+        let [lo, hi] = self.limits_deg[joint];
+        (lo.to_radians() - 1e-9..=hi.to_radians() + 1e-9).contains(&angle)
     }
 
     /// Углы для центра захвата `p` и поворота ладони `r`; ветвь запястья ближе к `near`.
@@ -128,7 +129,16 @@ impl Geometry {
         }
         let q3 = c3.acos();
         let q2 = rr.atan2(zz) - (l2 * q3.sin()).atan2(self.l1 + l2 * q3.cos());
-        let r03 = matmul(&rz(q1), &ry(q2 + q3));
+        let mut fixed = *near;
+        fixed[..3].copy_from_slice(&[q1, q2, q3]);
+        (0..3).all(|i| self.joint_within(i, fixed[i]))
+            .then(|| self.wrist(r, &fixed)).flatten()
+            .ok_or_else(|| format!("поза TCP {:?} вне пределов суставов", p.map(|c| (c * 1000.0).round())))
+    }
+
+    /// Ориентация кисти с заданным положением первых трёх суставов.
+    pub fn wrist(&self, r: &Mat, near: &[f64; 6]) -> Option<[f64; 6]> {
+        let r03 = matmul(&rz(near[0]), &ry(near[1] + near[2]));
         let m = matmul(&transpose(&r03), r);
         let s5 = m[0][2].hypot(m[1][2]);
         let mut best: Option<([f64; 6], f64)> = None;
@@ -141,8 +151,8 @@ impl Geometry {
             };
             // Угол вращения выбирается среди равных по модулю 2π ближе к прошлому.
             let wrap = |v: f64, near: f64| v + ((near - v) / std::f64::consts::TAU).round() * std::f64::consts::TAU;
-            let q = [q1, q2, q3, wrap(q4, near[3]), q5, wrap(q6, near[5])];
-            if !self.within(&q) {
+            let q = [near[0], near[1], near[2], wrap(q4, near[3]), q5, wrap(q6, near[5])];
+            if !(3..6).all(|i| self.joint_within(i, q[i])) {
                 continue;
             }
             let cost: f64 = q.iter().zip(near).map(|(a, b)| (a - b).powi(2)).sum();
@@ -150,7 +160,7 @@ impl Geometry {
                 best = Some((q, cost));
             }
         }
-        best.map(|(q, _)| q).ok_or_else(|| format!("поза TCP {:?} вне пределов суставов", p.map(|c| (c * 1000.0).round())))
+        best.map(|(q, _)| q)
     }
 }
 

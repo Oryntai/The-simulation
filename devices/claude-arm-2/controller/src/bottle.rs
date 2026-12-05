@@ -26,6 +26,27 @@ pub struct Spec {
     pub discharge: f64,
 }
 
+impl Spec {
+    /// Верхняя оценка первого момента массы относительно точки хвата.
+    /// В каждой полосе берём самый дальний край и объём всей полосы.
+    pub fn grasp_mass_moment(&self) -> f64 {
+        let height = self.profile.last().expect("профиль не пуст")[0];
+        let grasp = height - self.mouth_above_grasp;
+        let slabs = (height / STEP_M).ceil() as usize;
+        let dz = height / slabs as f64;
+        let water = (0..slabs).map(|k| {
+            let z0 = k as f64 * dz;
+            let z1 = z0 + dz;
+            let r = self.profile.iter().filter(|p| p[0] > z0 && p[0] < z1)
+                .map(|p| p[1]).fold(radius(&self.profile, z0).max(radius(&self.profile, z1)), f64::max);
+            let lever = r.hypot((z0 - grasp).abs().max((z1 - grasp).abs()));
+            std::f64::consts::PI * r * r * dz * self.density * lever
+        }).sum::<f64>();
+        let shell = self.empty_kg * self.radius.hypot(self.mouth_above_grasp.max(self.height - self.mouth_above_grasp));
+        water + shell
+    }
+}
+
 struct Row {
     s0: f64,
     ds: f64,
