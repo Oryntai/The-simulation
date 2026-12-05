@@ -17,6 +17,19 @@ use sim_cli::view::{RunView, campaign_bindings};
 #[path = "../src/tasks/campaign/depth_budget.rs"]
 mod depth_budget;
 
+fn output_with_retry(command: &mut Command) -> std::io::Result<std::process::Output> {
+    // A concurrent fork can briefly retain the copied executable's writable fd.
+    for _ in 0..19 {
+        match command.output() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    command.output()
+}
+
 const MANIFEST: &str = r#"
 version = 1
 [assemblies.block]
@@ -100,7 +113,7 @@ impl Stand {
         if !args.contains(&"--jobs") {
             command.args(["--jobs", "1"]);
         }
-        let output = command.args(args).output().unwrap();
+        let output = output_with_retry(command.args(args)).unwrap();
         assert_eq!(
             output.status.code(),
             Some(code),

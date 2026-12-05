@@ -1,0 +1,13 @@
+firmware_fnv = 733904fbe2ac21ab
+step_s = 25e-6
+assist steps=120000 hash=2c7fc9cdf8bc1a54
+wrong_payload steps=120000 hash=cdaaa55d3b39d660
+hold_relaxed steps=120000 hash=8dabb82be444bf00
+cold steps=120000 hash=488c1833d8275bae
+water steps=120000 hash=5c8629d2c205041b
+obstacle steps=160000 hash=1c16134037bbbc87
+fault_estop steps=120000 hash=5542b86b78095429
+fault_sensor steps=120000 hash=00cadc80d7d6aa7d
+fault_jam steps=160000 hash=fd5d7bd491bf5180
+fault_radio steps=120000 hash=6b2d3a1a92ae58c6
+fault_hang steps=120000 hash=5c4afc0d78b24d04

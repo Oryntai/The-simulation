@@ -492,17 +492,22 @@ def device():
 # Литровая ПЭТ-бутылка: корпус Ø80 до 195 мм, плечики до 235 мм, горло Ø27 (внутри 21.7 мм) до 270 мм.
 BOTTLE_PROFILE = [[0.0, 0.0395], [0.194, 0.0395], [0.234, 0.01085], [0.269, 0.01085]]
 WATER_ML = 1000.0
+PET_KG = 0.035
+WATER_DENSITY_KG_M3 = 998.2
 
 
 def frustum(r1, r2, h):
     return math.pi * h / 3 * (r1 * r1 + r1 * r2 + r2 * r2)
 
 
-def bottle_water():
+def bottle_water(water_ml=WATER_ML):
     """Центр тяжести и объём полной стоящей бутылки (для массы тела)."""
     p = BOTTLE_PROFILE
     vol, mom, z = 0.0, 0.0, 0.0
-    target = WATER_ML * 1e-6
+    target = water_ml * 1e-6
+    capacity = sum(frustum(r0, r1, z1 - z0) for (z0, r0), (z1, r1) in zip(p, p[1:]))
+    if not 0 < target <= capacity:
+        raise ValueError(f"Объём воды должен быть в диапазоне (0, {capacity * 1e6:.1f}] мл")
     # слоями по 0.1 мм
     dz = 1e-4
     while vol < target and z < p[-1][0]:
@@ -517,24 +522,25 @@ def bottle_water():
     return vol, mom / vol, z
 
 
-def bottle():
-    vol, zc, level = bottle_water()
-    water = 998.2 * WATER_ML * 1e-6
-    pet = 0.035
+def bottle(water_ml=WATER_ML, pet=PET_KG):
+    _, zc, level = bottle_water(water_ml)
+    water = WATER_DENSITY_KG_M3 * water_ml * 1e-6
     m = water + pet
     # Вода — столб до уровня, ПЭТ — тонкая оболочка; инерция как у сплошного цилиндра высотой до уровня.
     com = [0.0, 0.0, (water * (zc + 0.001) + pet * 0.12) / m]
     ixx = water * (3 * 0.0395 ** 2 + level ** 2) / 12 + water * ((zc + 0.001) - com[2]) ** 2 + pet * (0.04 ** 2 / 2 + 0.27 ** 2 / 12)
     izz = water * 0.0395 ** 2 / 2 + pet * 0.04 ** 2
     shell = [0.5, 0.75, 0.95, 0.35]
-    lines = ["# Литровая ПЭТ-бутылка с 1 л воды, крышка снята. Пишет tools/make_arm.py.",
+    fill = "1 л" if water_ml == WATER_ML else f"{water_ml:g} мл"
+    pet_source = "типичная литровая бутылка" if pet == PET_KG else "оценка для литровой бутылки"
+    lines = [f"# Литровая ПЭТ-бутылка с {fill} воды, крышка снята. Пишет tools/make_arm.py.",
              f"# Вода входит в массу тела неподвижно (уровень {level * 1000:.0f} мм, центр {zc * 1000:.1f} мм от внутреннего дна);",
              "# процесс «жидкость» прикладывает разницу с фактической водой.",
              'format = 3', 'name = "бутылка"', "", "[[links]]", 'name = "корпус"', "",
              "[links.joint]", 'kind = "free"', 'name = "корпус"', "damping = 0.0", "friction_loss = 0.0", "armature = 0.0", "",
              "[links.mass]", 'kind = "explicit"', f"mass_kg = {fmt(m)}", f"com_m = {fmt(com)}",
              f"inertia_kg_m2 = {fmt([ixx, ixx, izz, 0.0, 0.0, 0.0])}",
-             f'provenance = {{ estimate = "вода 998.2 кг/м³ при 20 °C, 1 л; ПЭТ 35 г — типичная литровая бутылка, не взвешено" }}', ""]
+             f'provenance = {{ estimate = "вода 998.2 кг/м³ при 20 °C, {fill}; ПЭТ {pet * 1000:g} г — {pet_source}, не взвешено" }}', ""]
     vis = [("cylinder", (0.04, 0.195), [0.0, 0.0, 0.0975], shell),
            ("cylinder", (0.0395, level), [0.0, 0.0, 0.001 + level / 2], [0.35, 0.6, 0.95, 0.55]),
            ("cylinder", (0.026, 0.04), [0.0, 0.0, 0.215], shell),

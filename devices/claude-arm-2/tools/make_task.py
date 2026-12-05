@@ -102,7 +102,7 @@ def config():
                    "empty_kg": 0.035, "density": 998.2, "discharge": 0.6},
         # Камера — как её знает контроллер: номинал каталога и чертежа, без ошибки крепления экземпляра.
         "camera": {"width": 424, "height": 240, "fx": 223.4, "fy": 223.4, "cx": 212.0, "cy": 120.0,
-                   "mount": [CAM_OPTICAL[0], CAM_OPTICAL[1], CAM_OPTICAL[2] - TCP_Z], "min_m": 0.07, "max_m": 0.8},
+                   "mount": [CAM_OPTICAL[0], CAM_OPTICAL[1], CAM_OPTICAL[2] - TCP_Z], "max_m": 0.8},
         # Что известно о предметах: высота среза горла бутылки и пределы высоты кружки.
         "expect": {"bottle_top": 0.27, "mug_top": [0.06, 0.15]},
         **({"dump": os.environ["DUMP"]} if os.environ.get("DUMP") else {}),

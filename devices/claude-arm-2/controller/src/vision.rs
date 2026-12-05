@@ -23,8 +23,7 @@ pub struct Camera {
     pub cy: f64,
     /// Оптический центр в осях ладони относительно центра захвата, м. Оси кадра — оси ладони.
     pub mount: V3,
-    /// Паспортная ближняя дальность: ближе глубины нет.
-    pub min_m: f64,
+    /// Дальняя граница поиска предметов по измеренной глубине, м.
     pub max_m: f64,
 }
 
@@ -175,13 +174,13 @@ pub fn find(stack: &Stack, cam: &Camera, expect: &Expect, tcp: V3, r: &Mat) -> R
     }
     let table_points = residuals.len();
     let bias = percentile(&mut residuals, 0.5);
-    // Точки над столом, без самой руки (губы под камерой) и ближе паспортных 7 см.
+    // Точки над столом и в пределах поиска, без самой руки (губы под камерой).
     let rt = transpose(r);
     let mut points: Vec<Option<V3>> = vec![None; w * h];
     let mut depth = vec![0.0; w * h];
     for i in 0..w * h {
         let Some(d) = stack.depth(i) else { continue };
-        if d < cam.min_m || d > cam.max_m {
+        if d > cam.max_m {
             continue;
         }
         let d = d - bias;

@@ -9,6 +9,19 @@ use sim_task::verdict::{HazardClass, REGISTRY};
 #[path = "stage6/thresholds.rs"]
 mod thresholds;
 
+fn output_with_retry(command: &mut Command) -> std::io::Result<std::process::Output> {
+    // A concurrent fork can briefly retain the copied executable's writable fd.
+    for _ in 0..19 {
+        match command.output() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    command.output()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Acceptance {
@@ -174,13 +187,14 @@ fn cli_at(binary: &Path, file: &Path, args: &[&str], expected_exit: i32) -> Valu
 }
 
 fn cli_output(binary: &Path, file: &Path, args: &[&str], expected_exit: i32) -> Vec<u8> {
-    let process = Command::new(binary)
-        .arg("--campaign")
-        .arg(file)
-        .arg("--json")
-        .args(args)
-        .output()
-        .expect("запуск штатного CLI");
+    let process = output_with_retry(
+        Command::new(binary)
+            .arg("--campaign")
+            .arg(file)
+            .arg("--json")
+            .args(args),
+    )
+    .expect("запуск штатного CLI");
     assert_eq!(
         process.status.code(),
         Some(expected_exit),

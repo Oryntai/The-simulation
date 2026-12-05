@@ -23,6 +23,19 @@ use sim_task::{
 mod depth_pair_oracle;
 use depth_pair_oracle::required_interactions;
 
+fn output_with_retry(command: &mut Command) -> std::io::Result<std::process::Output> {
+    // A concurrent fork can briefly retain the copied executable's writable fd.
+    for _ in 0..19 {
+        match command.output() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    command.output()
+}
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -51,7 +64,7 @@ impl Scratch {
         if !options.contains(&"--jobs") {
             command.args(["--jobs", "1"]);
         }
-        let output = command.args(options).output().unwrap();
+        let output = output_with_retry(command.args(options)).unwrap();
         assert_eq!(
             output.status.code(),
             Some(code),
@@ -304,12 +317,13 @@ fn при_нехватке_факторов_отчёт_указывает_неп
         assert_eq!(depth["pairs"], counts(12, 12, 12));
         assert_eq!(depth["safety_triples"], counts(0, 0, 0));
         assert_eq!(depth["safety_triples_not_required"], reason);
-        let output = Command::new(s.0.join("sim-run"))
-            .arg("--campaign")
-            .arg(&manifest)
-            .args(["--jobs", "1"])
-            .output()
-            .unwrap();
+        let output = output_with_retry(
+            Command::new(s.0.join("sim-run"))
+                .arg("--campaign")
+                .arg(&manifest)
+                .args(["--jobs", "1"]),
+        )
+        .unwrap();
         assert!(output.status.success());
         let output = String::from_utf8(output.stdout).unwrap();
         assert!(output.contains(&reason), "{output}");

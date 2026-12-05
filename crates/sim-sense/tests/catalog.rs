@@ -147,6 +147,35 @@ fn invalid_catalog_data_are_refused() {
 }
 
 #[test]
+fn invalid_min_depth_is_refused_in_catalog_and_instance() {
+    let base = "id='depth'\nname='Глубина'\nkind='depth_camera'\n[model]\n";
+    for value in [0.0, -0.01, 0.8, 1.0] {
+        let err = SensorSpec::parse(&format!(
+            "{base}far_m={{value=0.8, provenance='measured', source='стенд'}}\n\
+             min_depth_m={{value={value:?}, provenance='measured', source='стенд'}}"
+        ))
+        .unwrap_err();
+        assert!(err.contains("min_depth_m"), "{err}");
+    }
+
+    let dir = CatalogDir::new("проверка-минимальной-глубины");
+    dir.add(
+        "depth",
+        SensorKind::DepthCamera,
+        &[("min_depth_m", 0.07), ("far_m", 0.8)],
+    );
+    let catalog = dir.catalog();
+    for (key, value) in [("min_depth_m", 0.0), ("min_depth_m", 0.8), ("far_m", 0.07)] {
+        let mut camera = sensor("глубина", "depth");
+        camera.params.insert(key.into(), value);
+        let scene = world("", "0 0 0", vec![camera]);
+        let mut runtime = Runtime::load(scene.clone()).unwrap();
+        let err = install(&mut runtime, &scene, &catalog).err().unwrap();
+        assert!(err.contains("min_depth_m"), "{key}: {err}");
+    }
+}
+
+#[test]
 fn missing_invalid_and_unproven_instance_parameters() {
     let dir = CatalogDir::new("проверка");
     dir.write(

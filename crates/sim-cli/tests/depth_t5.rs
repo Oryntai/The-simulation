@@ -22,6 +22,19 @@ use toml::Value as Toml;
 #[path = "fixtures/electrical_verdict.rs"]
 mod electrical_verdict;
 
+fn output_with_retry(command: &mut Command) -> std::io::Result<std::process::Output> {
+    // A concurrent fork can briefly retain the copied executable's writable fd.
+    for _ in 0..19 {
+        match command.output() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    command.output()
+}
+
 const JOINT: &str = "стык-т5-эталон";
 const STEPS: u32 = 1024; // Сетка теста solder_window.rs, шаг до 1,8 мс для корпуса.
 
@@ -173,12 +186,13 @@ solder = "{name}-setup.toml"
                 self.assemblies
             ),
         );
-        Command::new(self.dir.join("sim-run"))
-            .arg("--campaign")
-            .arg(self.dir.join("campaign.toml"))
-            .arg("--json")
-            .output()
-            .unwrap()
+        output_with_retry(
+            Command::new(self.dir.join("sim-run"))
+                .arg("--campaign")
+                .arg(self.dir.join("campaign.toml"))
+                .arg("--json"),
+        )
+        .unwrap()
     }
 
     fn report(&self) -> Value {

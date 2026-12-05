@@ -1115,13 +1115,14 @@ impl Runtime {
     }
 
     /// Версия и отпечаток файла загруженной библиотеки физики.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     pub fn physics_engine_identity() -> Result<(String, u64), String> {
         use std::ffi::{CStr, OsStr, c_char, c_int, c_void};
         use std::os::unix::ffi::OsStrExt;
         use std::path::Path;
 
-        // Раскладка Dl_info из <dlfcn.h> SDK macOS.
+        // Раскладка Dl_info из <dlfcn.h>: одинакова в SDK macOS и в glibc
+        // (dli_fname, dli_fbase, dli_sname, dli_saddr); dladdr в glibc — часть libc.
         #[repr(C)]
         struct ImageInfo {
             file: *const c_char,
@@ -1134,13 +1135,13 @@ impl Runtime {
         }
         let mut info = std::mem::MaybeUninit::uninit();
         let address = sim_mujoco::ffi::mj_versionString as *const c_void;
-        // При успехе dyld заполняет Dl_info и владеет строкой пути загруженного образа.
+        // При успехе загрузчик (dyld или ld.so) заполняет Dl_info и владеет строкой пути образа.
         if unsafe { dladdr(address, info.as_mut_ptr()) } == 0 {
-            return Err("dyld не разрешил образ MuJoCo".into());
+            return Err("загрузчик не разрешил образ MuJoCo".into());
         }
         let info = unsafe { info.assume_init() };
         if info.file.is_null() {
-            return Err("dyld не вернул путь загруженного MuJoCo".into());
+            return Err("загрузчик не вернул путь загруженного MuJoCo".into());
         }
         let path = Path::new(OsStr::from_bytes(
             unsafe { CStr::from_ptr(info.file) }.to_bytes(),
@@ -1149,7 +1150,7 @@ impl Runtime {
         Ok((sim_mujoco::version(), fnv1a(bytes)))
     }
 
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
     pub fn physics_engine_identity() -> Result<(String, u64), String> {
         Err("определение двоичного образа MuJoCo на этой платформе не поддержано".into())
     }

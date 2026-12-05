@@ -1,1 +1,10 @@
 /target
+# Журналы MuJoCo, кэш Python, сгенерированные варианты разброса руки (tools/make_variants.py)
+MUJOCO_LOG.TXT
+__pycache__/
+/devices/claude-arm-2/variants/
+# ngspice собирается локально (PORTING_PC.md): в бинарниках путь сборки и модуль под GPL
+/assets/third_party/ngspice/bin/
+/assets/third_party/ngspice/lib/
+/assets/third_party/ngspice/share/
+/assets/third_party/ngspice/COPYING

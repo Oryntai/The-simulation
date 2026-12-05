@@ -343,8 +343,13 @@ impl CameraSensor {
                                     );
                                 }
                             }
-                            CameraMode::Depth { hole_probability } => {
+                            CameraMode::Depth {
+                                hole_probability,
+                                min_depth_m,
+                            } => {
+                                // Порог применяется после выбора видимой поверхности.
                                 let mm = if pixel.id.is_some()
+                                    && min_depth_m.is_none_or(|min| pixel.depth >= min)
                                     && !pipeline::event(hole_probability, rng)
                                 {
                                     let depth =

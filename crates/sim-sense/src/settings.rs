@@ -63,7 +63,7 @@ pub(crate) fn check_fields<'a>(
             || (kind.camera() && CAMERA.contains(&key))
             || match kind {
                 SensorKind::ColorCamera => matches!(key, "ambient" | "spatial_samples"),
-                SensorKind::DepthCamera => key == "hole_probability",
+                SensorKind::DepthCamera => matches!(key, "hole_probability" | "min_depth_m"),
                 SensorKind::Encoder => {
                     matches!(key, "encoder_mode" | "encoder_period" | "encoder_zero")
                 }
@@ -85,8 +85,8 @@ pub(crate) fn check_fields<'a>(
                 "latency_s" | "fault_at_s" | "readout_s" | "exposure_s" => causal_time(v).is_some(),
                 "noise_std" | "drift_rw_std" | "quantum" | "range_min_m" => v >= 0.0,
                 "drop_probability" | "hole_probability" | "ambient" => (0.0..=1.0).contains(&v),
-                "fx" | "fy" | "near_m" | "far_m" | "encoder_period" | "patch_radius_m"
-                | "patch_area_m2" | "touch_threshold_n" | "range_max_m" => v > 0.0,
+                "fx" | "fy" | "near_m" | "far_m" | "min_depth_m" | "encoder_period"
+                | "patch_radius_m" | "patch_area_m2" | "touch_threshold_n" | "range_max_m" => v > 0.0,
                 "saturation" => v == 0.0 || v == 1.0,
                 "encoder_mode" => v.fract() == 0.0 && (0.0..=2.0).contains(&v),
                 "fault" => v.fract() == 0.0 && (0.0..=3.0).contains(&v),
@@ -102,6 +102,7 @@ pub(crate) fn check_fields<'a>(
         ("gyro_min", "gyro_max"),
         ("range_min_m", "range_max_m"),
         ("near_m", "far_m"),
+        ("min_depth_m", "far_m"),
     ] {
         if numbers
             .get(min)
@@ -158,8 +159,14 @@ pub(crate) struct CameraSettings {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CameraMode {
-    Color { ambient: f64, spatial_samples: u32 },
-    Depth { hole_probability: f64 },
+    Color {
+        ambient: f64,
+        spatial_samples: u32,
+    },
+    Depth {
+        hole_probability: f64,
+        min_depth_m: Option<f64>,
+    },
 }
 
 pub(crate) struct Fields<'a> {
@@ -177,11 +184,15 @@ impl<'a> Fields<'a> {
     }
 
     pub fn get(&self, key: &str) -> Result<f64, String> {
+        self.optional(key)
+            .ok_or_else(|| format!("параметр «{key}» обязателен, значение неизвестно"))
+    }
+
+    fn optional(&self, key: &str) -> Option<f64> {
         self.overrides
             .get(key)
             .copied()
             .or_else(|| self.spec.model.get(key).and_then(|p| p.value()))
-            .ok_or_else(|| format!("параметр «{key}» обязателен, значение неизвестно"))
     }
 
     fn time(&self, key: &str) -> Result<Time, String> {
@@ -283,8 +294,13 @@ impl<'a> Fields<'a> {
             if far > f64::from(u16::MAX) / 1000.0 {
                 return Err("far_m превышает диапазон DepthMm16".into());
             }
+            let min_depth_m = self.optional("min_depth_m");
+            if min_depth_m.is_some_and(|min| min >= far) {
+                return Err("min_depth_m должна быть меньше far_m".into());
+            }
             CameraMode::Depth {
                 hole_probability: self.get("hole_probability")?,
+                min_depth_m,
             }
         };
         let settings = CameraSettings {

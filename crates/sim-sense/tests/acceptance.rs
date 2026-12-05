@@ -533,6 +533,40 @@ fn off_axis_depth_clips_near_far_and_behind_before_resolving_occlusion() {
 }
 
 #[test]
+fn min_depth_masks_the_nearest_surface_without_revealing_the_background() {
+    let dir = CatalogDir::new("минимальная-глубина");
+    let lens = [
+        ("width", 3.0),
+        ("height", 1.0),
+        ("cx", 1.5),
+        ("cy", 0.5),
+        ("fx", 2.0),
+        ("fy", 2.0),
+    ];
+    dir.add("depth", SensorKind::DepthCamera, &lens);
+    dir.add(
+        "limited",
+        SensorKind::DepthCamera,
+        &[lens.as_slice(), &[("min_depth_m", 0.07)]].concat(),
+    );
+    let scene = world(
+        r#"<geom type="plane" size="3 3 .1" pos="0 0 .5"/>
+           <geom type="box" size=".01 .01 .01" pos="0 0 .06"/>"#,
+        "0 0 0",
+        vec![sensor("обычная", "depth"), sensor("с порогом", "limited")],
+    );
+    let mut rt = Runtime::load(scene.clone()).unwrap();
+    let handles = install(&mut rt, &scene, &dir.catalog()).unwrap();
+    run(&mut rt, 0.0);
+    let obs = rt.observe();
+    for (handle, expected) in handles.iter().zip([[500, 50, 500], [500, 0, 500]]) {
+        let frame = obs.frame(handle.signal("depth").unwrap()).unwrap();
+        assert!(frame.valid);
+        assert_eq!(depth_mm(frame), expected);
+    }
+}
+
+#[test]
 fn white_noise_streams_are_independent_and_walk_scales_at_both_rates() {
     let dir = CatalogDir::new("частоты-и-потоки");
     for (part, hz) in [("slow", 100.0), ("fast", 1000.0)] {

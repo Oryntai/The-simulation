@@ -479,7 +479,9 @@ fn rejects_unexcited_branches_and_keeps_independent_stiffness() {
         Outcome::NotAnalyzed { .. }
     ));
     // На одной стороне остаётся независимый наклон ΔT/Δq = 0,1/0,01 Н·м/рад.
-    assert!((value(&result, Parameter::Stiffness) - 10.0).abs() < 1e-12);
+    // Округление при нормировке, SVD и обращении податливости даёт на x86_64 ошибку ≈ 1,82e-12.
+    let stiffness = value(&result, Parameter::Stiffness);
+    assert!((stiffness - 10.0).abs() < 5e-12, "жёсткость = {stiffness:.17}");
 }
 
 #[test]

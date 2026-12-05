@@ -1,0 +1,125 @@
+# Уровни чувствительности для мира. Номиналы контроллера остаются в control.toml.
+
+[factors.link-mass]
+changes = "Масса и тензор инерции всех звеньев device.toml, включая стойку и инструмент, при неизменных центрах масс."
+unit = "масштаб"
+nominal = 1.0
+lo = 0.9
+hi = 1.1
+provenance = "estimate"
+source = "Номинал из device.toml; ±10 % — оценка для проверки чувствительности, без взвешивания."
+
+[factors.csg-stiffness]
+changes = "Постоянная крутильная жёсткость трёх CSG-25-50."
+unit = "Н·м/рад"
+nominal = 20000.0
+lo = 20000.0
+hi = 25000.0
+provenance = "datasheet"
+source = "Harmonic Drive CSG-25-50-2A-GR: https://www.harmonicdrive.net/products/component-sets/cup-type/csg-2a/csg-25-50-2a-gr и каталог Component Set CSG/CSF, стр. 42, таблица для i = 50: https://www.harmonicdrive.net/_hd/content/documents/CSG-CSF_Component.pdf#page=12"
+curve_nm_rad = [25000.0, 34000.0, 44000.0]
+breakpoints_nm = [14.0, 48.0]
+approx_min_fraction = 0.8
+model = "При |T| до 14 Н·м действует K1, от 14 до 48 Н·м — K2, далее K3. Каталог называет приблизительный минимум 80 % табличной жёсткости. sim-drive использует один наклон: lo = 0.8 K1 совпадает с текущим номиналом, hi = табличный K1. Верхний допуск производителя не указан; переходы на K2/K3 при нагрузке не моделируются."
+
+[factors.ak-backlash]
+changes = "Полный зазор трёх позиционных AK60-6 в запястье, без реечного привода схвата."
+unit = "градус"
+nominal = 0.1
+lo = 0.05
+hi = 0.55
+provenance = "estimate"
+level_provenance = { nominal = "estimate", lo = "estimate", hi = "datasheet" }
+source = "0.1° — текущая оценка, 0.05° — оценочный нижний уровень. CubeMars AK60-6 V1.1 KV140, строка «Backlash (°) | 0.55», без обозначения min/max; 0.55° подаётся в модель как полный зазор: https://www.cubemars.com/product/ak60-6-v1-1-kv140-robotic-actuator.html"
+
+[factors.ak-stiffness]
+changes = "Постоянная крутильная жёсткость трёх позиционных AK60-6."
+unit = "Н·м/рад"
+nominal = 600.0
+lo = 300.0
+hi = 900.0
+provenance = "estimate"
+source = "600 Н·м/рад — гипотеза из device.toml; ±50 % — оценка для проверки чувствительности без замеров."
+
+[factors.grip-friction]
+changes = "Оба тангенциальных коэффициента трения подушек схвата о бутылку."
+unit = "масштаб μ"
+materials = ["резина", "ПЭТ"]
+nominal_mu = 0.9
+nominal = 1.0
+lo = 0.6
+hi = 1.4
+provenance = "estimate"
+source = "Номинал 0.9 из contact-materials.toml; границы — оценки без испытаний резины по ПЭТ."
+
+[factors.bottle-friction]
+changes = "Оба тангенциальных коэффициента трения бутылки о стол."
+unit = "масштаб μ"
+materials = ["ПЭТ", "дерево"]
+nominal_mu = 0.4
+nominal = 1.0
+lo = 0.6
+hi = 1.4
+provenance = "estimate"
+source = "Номинал 0.4 из contact-materials.toml; границы — оценки без испытаний ПЭТ по дереву."
+
+[factors.mug-friction]
+changes = "Оба тангенциальных коэффициента трения кружки о стол."
+unit = "масштаб μ"
+materials = ["керамика", "дерево"]
+nominal_mu = 0.5
+nominal = 1.0
+lo = 0.6
+hi = 1.4
+provenance = "estimate"
+source = "Номинал 0.5 из contact-materials.toml; границы — оценки без испытаний керамики по дереву."
+
+[factors.camera-mount]
+changes = "Ошибка крепления камеры: перенос XYZ, затем углы roll, pitch, yaw."
+unit = "м, рад"
+nominal = [0.0004, -0.0003, 0.0005, 0.002617994, -0.001745329, 0.003490659]
+lo = [-0.0004, 0.0003, -0.0005, -0.002617994, 0.001745329, -0.003490659]
+hi = [0.0008, -0.0006, 0.001, 0.005235988, -0.003490658, 0.006981318]
+provenance = "estimate"
+source = "Текущий оценочный вектор из device.toml, зеркальный и удвоенный; без замера остатка калибровки."
+
+[factors.ati-bias]
+changes = "Скалярный bias силы и скалярный bias момента, каждый общий для трёх осей своей группы."
+unit = "Н, Н·м"
+nominal = [0.0, 0.0]
+lo = [-0.02, -0.00025]
+hi = [0.02, 0.00025]
+provenance = "estimate"
+source = "Оценка смещения в один шаг разрешения ATI Mini40 SI-40-2 (Fx/Fy 0.01 Н, Fz 0.02 Н, моменты 0.00025 Н·м); ATI предлагает запрашивать данные по точности отдельно: https://www.ati-ia.com/products/ft/ft_models.aspx?id=Mini40"
+
+[factors.bottle-mass]
+changes = "Масса пустой ПЭТ-тары; пересчитываются начальная масса, центр масс и инерция полной бутылки."
+unit = "кг"
+nominal = 0.035
+lo = 0.025
+hi = 0.045
+provenance = "estimate"
+source = "35 г из make_arm.py и make_task.py; ±10 г — оценка без взвешивания тары."
+
+[factors.water-volume]
+changes = "Начальный объём воды, её вклад в жёсткое тело бутылки и видимый уровень при rigid_initial."
+unit = "мл"
+nominal = 1000.0
+lo = 950.0
+hi = 1030.0
+provenance = "estimate"
+source = "1000 мл из case.toml; 950 и 1030 мл — оценка недолива и перелива в пределах геометрической вместимости модели."
+
+[worst]
+source = "Инженерная оценка для положения горла: тяжёлые звенья и груз усиливают просадку при мягких передачах, большой люфт ухудшает точность вращения, слабый хват допускает смещение бутылки, а удвоенная ошибка камеры ухудшает начальную наводку. Низкое трение о стол облегчает сдвиг предметов; положительный bias выбран как стрессовая комбинация."
+link-mass = "hi"
+csg-stiffness = "lo"
+ak-backlash = "hi"
+ak-stiffness = "lo"
+grip-friction = "lo"
+bottle-friction = "lo"
+mug-friction = "lo"
+camera-mount = "hi"
+ati-bias = "hi"
+bottle-mass = "hi"
+water-volume = "hi"
