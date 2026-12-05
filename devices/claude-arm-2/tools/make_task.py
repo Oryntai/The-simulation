@@ -90,7 +90,8 @@ def program():
         move([pre[0], pre[1] - OFFSET, place[2]], 1.5),
         move([high[0], high[1] - OFFSET, high[2]], 1.5),
         {"move": {"p": [0.30, 0.0, 0.35], **CARRY, "t": 2.0, "joint": True}},
-        {"look": {**LOOK, "t": 1.7, "verify": True, "retry": SECOND_VIEW}},
+        # После отхода рука уже в верхней позиции, откуда до взгляда достаточно 1 с.
+        {"look": {**LOOK, "t": 1.0, "verify": True, "retry": SECOND_VIEW}},
     ]
 
 
