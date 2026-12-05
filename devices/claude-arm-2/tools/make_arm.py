@@ -32,6 +32,19 @@ D_SENSOR = 0.0122   # высота ATI Mini40
 TCP_Z = 0.085       # от основания ладони до центра захвата
 TCP = D_FLANGE + D_PLATE + D_SENSOR + TCP_Z   # центр запястья — центр захвата
 
+# Provenance: estimate. Размеры, положение и массы труб взяты из эскиза.
+SHOULDER_TUBE_SIZE = (0.020, 0.240)  # радиус, длина
+SHOULDER_TUBE_CENTER = 0.150         # вдоль местной оси z
+SHOULDER_TUBE_KG = 0.22
+SHOULDER_TUBE_RHO = 1600.0           # углепластик, укладка неизвестна
+SHOULDER_TUBE_E = 70e9               # продольный модуль, Па, гипотеза
+FOREARM_TUBE_SIZE = (0.018, 0.100)
+FOREARM_TUBE_CENTER = 0.055
+FOREARM_TUBE_KG = 0.10
+# Материал трубы рукава в эскизе не задан. Алюминий 6061-T6 — гипотеза.
+FOREARM_TUBE_RHO = 2700.0
+FOREARM_TUBE_E = 68.9e9              # sim-fem::AL_6061_T6
+
 # Схват: шарики-подушки r 6 мм, по два по оси захвата (±15 мм) и по два вдоль бутылки (±25 мм).
 PAD_R = 0.006
 PAD_X = 0.0435      # центры подушек неподвижной губы и сжатой подвижной: бутылка Ø80 по центру
@@ -163,7 +176,7 @@ LINKS = []
 
 
 def link(name, parent, pos, joint, mass_parts, collisions, visuals, provenance, extra=""):
-    LINKS.append(dict(name=name, parent=parent, pos=pos, joint=joint, mass=composite(mass_parts),
+    LINKS.append(dict(name=name, parent=parent, pos=pos, joint=joint, mass=composite(mass_parts), mass_parts=mass_parts,
                       collisions=collisions, visuals=visuals, provenance=provenance, extra=extra))
 
 
@@ -201,14 +214,14 @@ link("башня", "стойка", [0.0, 0.0, H_YAW], ("hinge", "поворот"
 
 # Плечо: труба 40 мм из углепластика, на дальнем конце привод локтя осью Y с другой стороны.
 link("плечо", "башня", [0.0, 0.0, H_SHOULDER], ("hinge", "плечо", [0.0, 1.0, 0.0]),
-     [(0.22, "cylinder", (0.02, 0.24), [0.0, 0.0, 0.15], None),
+    [(SHOULDER_TUBE_KG, "cylinder", SHOULDER_TUBE_SIZE, [0.0, 0.0, SHOULDER_TUBE_CENTER], None),
       (0.12, "box", (0.06, 0.03, 0.05), [0.0, 0.0, 0.02], None),
       (0.10, "box", (0.06, 0.03, 0.05), [0.0, 0.0, L1 - 0.02], None),
       *maxon([0.0, -0.058, L1], Y)],
-     [("capsule", (0.022, 0.20), [0.0, 0.0, 0.15], None),
+     [("capsule", (0.022, 0.20), [0.0, 0.0, SHOULDER_TUBE_CENTER], None),
       ("cylinder", (0.045, 0.07), [0.0, -0.058, L1], Y)],
      [("box", (0.06, 0.03, 0.05), [0.0, 0.0, 0.02], None, PRINT),
-      ("cylinder", (0.02, 0.24), [0.0, 0.0, 0.15], None, DARK),
+      ("cylinder", SHOULDER_TUBE_SIZE, [0.0, 0.0, SHOULDER_TUBE_CENTER], None, DARK),
       ("box", (0.06, 0.03, 0.05), [0.0, 0.0, L1 - 0.02], None, PRINT),
       *actuator_visual([0.0, -0.058, L1], "y", 0.045, 0.07, GRAPH, ALU, PRINT)],
      "труба из углепластика 0.22 кг и две алюминиевые проушины 0.22 кг по эскизу; привод локтя 1.405 кг (каталог)")
@@ -225,12 +238,12 @@ link("предплечье", "плечо", [0.0, 0.0, L1], ("hinge", "локот
 
 # Рукав: вращается вокруг оси предплечья, несёт привод запястья (AK60-6 осью Y).
 link("рукав", "предплечье", [0.0, 0.0, E_ROLL], ("hinge", "ротация", [0.0, 0.0, 1.0]),
-     [(0.10, "cylinder", (0.018, 0.10), [0.0, 0.0, 0.055], None),
+     [(FOREARM_TUBE_KG, "cylinder", FOREARM_TUBE_SIZE, [0.0, 0.0, FOREARM_TUBE_CENTER], None),
       (0.06, "box", (0.05, 0.02, 0.04), [0.0, -0.035, L2B - 0.01], None),
       (AK60, "cylinder", (0.04, 0.036), [0.0, 0.035, L2B], Y)],
-     [("cylinder", (0.018, 0.10), [0.0, 0.0, 0.055], None),
+     [("cylinder", FOREARM_TUBE_SIZE, [0.0, 0.0, FOREARM_TUBE_CENTER], None),
       ("cylinder", (0.04, 0.036), [0.0, 0.035, L2B], Y)],
-     [("cylinder", (0.018, 0.10), [0.0, 0.0, 0.055], None, WHITE),
+     [("cylinder", FOREARM_TUBE_SIZE, [0.0, 0.0, FOREARM_TUBE_CENTER], None, WHITE),
       ("box", (0.05, 0.008, 0.06), [0.0, -0.035, L2B - 0.02], None, PRINT),
       *actuator_visual([0.0, 0.035, L2B], "y", 0.04, 0.036, DARK, ALU, BLUE)],
      "трубка и вилка запястья 0.16 кг по эскизу; AK60-6 0.368 кг (каталог)")
@@ -347,7 +360,7 @@ def maxon_params(limit_a, joint, load_j, damp_j, note):
     ]
 
 
-def ak60_params(limit_a, joint, load_j, damp_j, note, position=True):
+def ak60_params(limit_a, joint, load_j, damp_j, note, position=True, thermal=False):
     k = 0.078
     eta = 0.9
     j_rot = 2.435e-5 * 36
@@ -371,6 +384,17 @@ def ak60_params(limit_a, joint, load_j, damp_j, note, position=True):
         ("coupling_damping", 2 * 0.3 * math.sqrt(stiffness / damp_j)),
         ("control_hz", 2500.0), ("bus_delay_s", 0.0005),
     ]
+    if thermal:
+        rows += [
+            ("# CubeMars AK60-6 V1.1 KV140: 0.202 Ом межфазное, 6.5/22.7 А, 3/9 Н·м, среда −20…+50 °C.", None),
+            ("# https://www.cubemars.com/product/ak60-6-v1-1-kv140-robotic-actuator.html", None),
+            ("# Estimate до М5: Rwh = 1.5 К/Вт, Cw = 20 Дж/К; Rha = 4 К/Вт, Ch = 200 Дж/К.", None),
+            ("r_th_winding_housing_k_per_w", 1.5), ("tau_winding_s", 30.0),
+            ("r_th_housing_ambient_k_per_w", 4.0), ("tau_housing_s", 800.0),
+            ("# Estimate: воздух 25 °C; α меди 0.00393 1/К, всё I²R в обмотку, потери редуктора в корпус. Проверить М5.", None),
+            ("ambient_c", 25.0), ("resistance_alpha_per_k", 0.00393),
+            ("winding_loss_fraction", 1.0), ("gear_loss_to_housing_fraction", 1.0),
+        ]
     if position:
         lo, hi = LIMITS[joint]
         kt_out = k * 6 * eta
@@ -387,32 +411,42 @@ def ak60_params(limit_a, joint, load_j, damp_j, note, position=True):
 
 
 TRAVEL = 2 * math.pi * 0.01   # шестерня r = 10 мм на рейке губы
-DRIVES = [
-    ("привод-поворота", "maxon-ec90-hd-csg25-50-position", "поворот",
-     maxon_params(4.0, "поворот", 0.6, 115.0, "Поворот: груз не поднимает, ток 4 А (32 Н·м) — для разгона.")),
-    ("привод-плеча", "maxon-ec90-hd-csg25-50-position", "плечо",
-     maxon_params(8.0, "плечо", 0.8, 30.0, "Плечо: статически до 18 Н·м с бутылкой на полном вылете, ток 8 А (65 Н·м) с запасом на разгон.")),
-    ("привод-локтя", "maxon-ec90-hd-csg25-50-position", "локоть",
-     maxon_params(8.0, "локоть", 0.3, 72.5, "Локоть: статически до 7 Н·м.")),
-    ("привод-ротации", "cubemars-ak60-6-position", "ротация",
-     ak60_params(9.0, "ротация", 0.02, 1800.0, "Вращение предплечья: до 2.3 Н·м при согнутом запястье, ток 9 А (3.8 Н·м).")),
-    ("привод-запястья", "cubemars-ak60-6-position", "запястье",
-     ak60_params(9.0, "запястье", 0.04, 1400.0, "Запястье: до 2.3 Н·м с бутылкой при горизонтальной кисти, ток 9 А (3.8 Н·м).")),
-    ("привод-кисти", "cubemars-ak60-6-position", "вращение",
-     ak60_params(6.0, "вращение", 0.01, 2700.0, "Вращение кисти: момент от смещения бутылки и воды, до 0.5 Н·м.")),
-    ("привод-схвата", "cubemars-ak60-6", "схват",
-     [("# Схват в режиме тока: команда — ток, сила сжатия F = k·N·η·I / r, около 42 Н на ампер.", None),
-      ("# Рейка: шестерня r = 10 мм, ход за оборот выходного вала 2π·r.", None),
-      ("linear_travel_m_per_rev", TRAVEL)]
-     + [r for r in ak60_params(2.0, "схват", 0.04, 1800.0, "Ток до 2 А: сжатие до 84 Н.", position=False)
-        if r[0] not in ("coupling_stiffness", "coupling_damping", "backlash") and not str(r[0]).startswith("# c =")
-        and not str(r[0]).startswith("# Люфт")]
-     + [("# Люфт и податливость рейки, приведённые к ходу губы: 0.1° на шестерне 10 мм и 2 мм/100 Н — гипотезы.", None),
-        ("backlash", math.radians(0.1) * 0.01),
-        ("coupling_stiffness", 5.0e4),
-        ("# c = 2ζ√(K·m), m = 0.04 кг губы плюс ротор, приведённый к ходу.", None),
-        ("coupling_damping", 2 / math.sqrt(2) * math.sqrt(5.0e4 * 0.04))]),
-]
+
+
+def drives(thermal=False):
+    return [
+        ("привод-поворота", "maxon-ec90-hd-csg25-50-position", "поворот",
+         maxon_params(4.0, "поворот", 0.6, 115.0, "Поворот: груз не поднимает, ток 4 А (32 Н·м) — для разгона.")),
+        ("привод-плеча", "maxon-ec90-hd-csg25-50-position", "плечо",
+         maxon_params(8.0, "плечо", 0.8, 30.0, "Плечо: статически до 18 Н·м с бутылкой на полном вылете, ток 8 А (65 Н·м) с запасом на разгон.")),
+        ("привод-локтя", "maxon-ec90-hd-csg25-50-position", "локоть",
+         maxon_params(8.0, "локоть", 0.3, 72.5, "Локоть: статически до 7 Н·м.")),
+        ("привод-ротации", "cubemars-ak60-6-position", "ротация",
+         ak60_params(9.0, "ротация", 0.02, 1800.0, "Вращение предплечья: до 2.3 Н·м при согнутом запястье, ток 9 А (3.8 Н·м).",
+                     thermal=thermal)),
+        ("привод-запястья", "cubemars-ak60-6-position", "запястье",
+         ak60_params(9.0, "запястье", 0.04, 1400.0, "Запястье: до 2.3 Н·м с бутылкой при горизонтальной кисти, ток 9 А (3.8 Н·м).",
+                     thermal=thermal)),
+        ("привод-кисти", "cubemars-ak60-6-position", "вращение",
+         ak60_params(6.0, "вращение", 0.01, 2700.0, "Вращение кисти: момент от смещения бутылки и воды, до 0.5 Н·м.",
+                     thermal=thermal)),
+        ("привод-схвата", "cubemars-ak60-6", "схват",
+         [("# Схват в режиме тока: команда — ток, сила сжатия F = k·N·η·I / r, около 42 Н на ампер.", None),
+          ("# Рейка: шестерня r = 10 мм, ход за оборот выходного вала 2π·r.", None),
+          ("linear_travel_m_per_rev", TRAVEL)]
+         + [r for r in ak60_params(2.0, "схват", 0.04, 1800.0, "Ток до 2 А: сжатие до 84 Н.",
+                                  position=False, thermal=thermal)
+            if r[0] not in ("coupling_stiffness", "coupling_damping", "backlash") and not str(r[0]).startswith("# c =")
+            and not str(r[0]).startswith("# Люфт")]
+         + [("# Люфт и податливость рейки, приведённые к ходу губы: 0.1° на шестерне 10 мм и 2 мм/100 Н — гипотезы.", None),
+            ("backlash", math.radians(0.1) * 0.01),
+            ("coupling_stiffness", 5.0e4),
+            ("# c = 2ζ√(K·m), m = 0.04 кг губы плюс ротор, приведённый к ходу.", None),
+            ("coupling_damping", 2 / math.sqrt(2) * math.sqrt(5.0e4 * 0.04))]),
+    ]
+
+
+DRIVES = drives()
 
 ENCODER_JOINTS = [("поворот", "башня"), ("плечо", "плечо"), ("локоть", "предплечье"),
                   ("ротация", "рукав"), ("запястье", "запястье"), ("вращение", "кисть")]
@@ -427,7 +461,7 @@ def encoder(name, link_name, joint, quantum, note):
         "drop_probability = 0.0", "fault = 0.0", "saturation = 0.0", ""])
 
 
-def device():
+def device(thermal=False):
     out = ['# Рука Claude, эскиз 2: кронштейн на струбцине. Пишет tools/make_arm.py, не править руками.',
            f'# Ось поворота на краю стола, выход поворота {H_YAW * 1000:.0f} мм над столешницей, ось плеча ещё {H_SHOULDER * 1000:.0f} мм выше.',
            f'# Плечо {L1 * 1000:.0f} мм, локоть — центр запястья {L2 * 1000:.0f} мм, центр запястья — центр захвата {TCP * 1000:.1f} мм.',
@@ -466,7 +500,7 @@ def device():
             out.append("")
         if l["extra"]:
             out.append(l["extra"])
-    for name, part, effort, params in DRIVES:
+    for name, part, effort, params in drives(thermal):
         out += ["[[drives]]", f'name = "{name}"', f'part = "{part}"', f'effort = "{effort}"', "", "[drives.params]"]
         for key, value in params:
             out.append(key if value is None else f"{key} = {fmt(value)}")

@@ -1196,6 +1196,7 @@ impl Kent {
                     self.next_skill(t);
                     return Ok(());
                 }
+                let previous_stage = self.pour.as_ref().map(|state| state.stage);
                 if self.pour.is_none() {
                     let start = self.mass.ok_or("налив без взвешивания")?;
                     self.pour = Some(PourState {
@@ -1227,7 +1228,14 @@ impl Kent {
                         abort: false,
                     });
                 }
-                if self.pour_step(t, wrench, raw_mass)? {
+                let done = self.pour_step(t, wrench, raw_mass)?;
+                let stage = if done { None } else { self.pour.as_ref().map(|state| state.stage) };
+                if stage != previous_stage {
+                    // Переход для привязки пролива и изгиба к отсчётам физики.
+                    let phase = stage.map_or_else(|| "Done".into(), |stage| format!("{stage:?}"));
+                    self.note(t, &format!("фаза налива {} нс: {phase}", (t * 1e9).round() as u64));
+                }
+                if done {
                     self.pour = None;
                     self.next_skill(t);
                 }

@@ -1,0 +1,38 @@
+# Первый проход: общий номинал и по одному изменённому фактору за раз.
+# Границы — оценки для проверки чувствительности до опыта В2 (MEASUREMENTS.md).
+
+[factors.discharge]
+table = "fluid"
+lo = 0.50
+nominal = 0.60
+hi = 0.75
+unit = "1"
+provenance = "estimate"
+source = "USBR, острая кромка около 0.61; границы для геометрии ПЭТ-горла: https://www.usbr.gov/tsc/techreferences/mands/wmm/chap02_08.html"
+
+[factors.detach_m_s]
+table = "fluid"
+lo = 0.08
+nominal = 0.15
+hi = 0.30
+unit = "m/s"
+provenance = "estimate"
+source = "Примерно половина и удвоение номинала. Смачивание и радиус кромки влияют на отрыв струи, Duez и др.: https://arxiv.org/abs/0910.3306"
+
+[factors.glug_ml_s]
+table = "бутылка"
+lo = 40.0
+nominal = 100.0
+hi = 160.0
+unit = "ml/s"
+provenance = "estimate"
+source = "Clanet и Searby для идеализированной перевёрнутой бутылки Ø79/21.7 мм дают порядок 43 мл/с; верхняя граница проверяет слабое ограничение: https://doi.org/10.1017/S002211200400936X"
+
+[factors.slosh_s]
+table = "fluid"
+lo = 0.025
+nominal = 0.047
+hi = 0.10
+unit = "s"
+provenance = "estimate"
+source = "Примерно половина и удвоение номинала; 1/ω₁ ≈ 0.047 с при R = 39.5 мм: https://ntrs.nasa.gov/api/citations/20160009699/downloads/20160009699.pdf#page=5"
