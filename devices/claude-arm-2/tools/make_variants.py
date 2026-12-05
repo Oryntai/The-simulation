@@ -2,6 +2,7 @@
 
 import argparse
 import math
+import os
 from pathlib import Path
 import re
 import tomllib
@@ -30,6 +31,9 @@ def require(condition, message):
 
 def plans(scatter):
     factors = scatter["factors"]
+    if "worst" not in scatter:
+        return {"water-nominal": {}, **{f"water-{key}-{level}": {key: level}
+                                       for key in factors for level in ("lo", "hi")}}
     worst = {key: value for key, value in scatter["worst"].items() if key != "source"}
     require(worst.keys() == factors.keys() and set(worst.values()) <= {"lo", "hi"},
             "Для worst нужен уровень lo/hi каждого фактора")
@@ -167,12 +171,42 @@ def build_instance(files, factors, levels):
     return result
 
 
-def generate(name, files, factors, levels):
+def build_water(files, factors, levels):
+    result = dict(files)
+    case = tomllib.loads(files["case.toml"])
+    liquid = case["models"]["вода"]
+    for key, spec in factors.items():
+        table = spec["table"]
+        require(table in ("fluid", "бутылка"), f"Неизвестная таблица воды {table}")
+        params = liquid["fluid"] if table == "fluid" else liquid["vessels"]["бутылка"]
+        require(params[key]["value"] == spec["nominal"], f"Номинал {key} расходится с case.toml")
+        if key in levels:
+            value = spec[levels[key]]
+            original = result["case.toml"]
+            pattern = rf"(?m)^({re.escape(key)} = \{{ value = )[^,]+"
+            changed, count = re.subn(pattern, lambda match: match[1] + repr(value), original)
+            require(count == 1, f"Ожидалось одно поле воды {key}")
+            result["case.toml"] = changed
+            params[key]["value"] = value
+            # Ссылка на диапазон остаётся в water.toml, происхождение номинала — в case.toml.
+    require(tomllib.loads(result["case.toml"]) == case, "Неожиданные изменения case.toml")
+    return result
+
+
+def generate(name, files, factors, levels, campaign="scatter"):
     folder = ARM / "variants" / name
-    result = build_instance(files, factors, levels)
+    if campaign == "water":
+        result = build_water(files, factors, levels)
+    elif campaign == "scatter":
+        result = build_instance(files, factors, levels)
+    else:
+        result = dict(files)
     for filename in WORLD_FILES:
         if not levels:
             require(result[filename] == files[filename], f"Номинал должен совпадать побайтно: {filename}")
+    if campaign == "bending":
+        from make_task import bending_readouts
+        result["profile.toml"] += "\n" + bending_readouts()
     for filename in TASK_FILES:
         task = tomllib.loads(files[filename])
         require(task["control"] == "control.toml" and task["profile"] == "profile.toml",
@@ -186,7 +220,7 @@ def generate(name, files, factors, levels):
     for filename, contents in result.items():
         path = folder / filename
         data = contents.encode("utf-8")
-        temporary = path.with_suffix(".toml.tmp")
+        temporary = path.with_suffix(f".toml.{os.getpid()}.tmp")
         temporary.write_bytes(data)
         temporary.replace(path)
         require(path.read_bytes() == data, f"Ошибка записи {path}")
@@ -194,12 +228,19 @@ def generate(name, files, factors, levels):
 
 
 def main():
-    scatter = tomllib.loads((ARM / "scatter.toml").read_text(encoding="utf-8"))
-    variants = plans(scatter)
     parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--water", action="store_const", const="water", dest="campaign")
+    modes.add_argument("--bending", action="store_const", const="bending", dest="campaign")
+    parser.set_defaults(campaign="scatter")
     parser.add_argument("variants", nargs="*", metavar="ВАРИАНТ")
     parser.add_argument("--list", action="store_true", help="вывести имена вариантов")
     args = parser.parse_args()
+    if args.campaign == "bending":
+        factors, variants = {}, {"bending-nominal": {}}
+    else:
+        spec = tomllib.loads((ARM / f"{args.campaign}.toml").read_text(encoding="utf-8"))
+        factors, variants = spec["factors"], plans(spec)
     names = list(dict.fromkeys(args.variants or variants))
     unknown = set(names) - variants.keys()
     if unknown:
@@ -212,7 +253,7 @@ def main():
     control = ARM / "control.toml"
     control_bytes = control.read_bytes()
     for name in names:
-        folder = generate(name, files, scatter["factors"], variants[name])
+        folder = generate(name, files, factors, variants[name], args.campaign)
         print(folder.relative_to(ARM).as_posix())
     require(control.read_bytes() == control_bytes, "Общий control.toml изменился")
 
