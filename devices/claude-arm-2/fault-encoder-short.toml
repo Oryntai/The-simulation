@@ -1,0 +1,7 @@
+[[fault]]
+id = "encoder-short"
+target = "sensor:рука/энкодер-запястье/value"
+kind = "drop"
+at_ns = 25000000000
+until_ns = 25200000000
+source = "Одиночный отказ в фазе режима налива, по журналу номинала A."

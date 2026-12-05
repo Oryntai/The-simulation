@@ -2,12 +2,12 @@
 
 use crate::DT;
 
-const ENCODER_STEP: f64 = std::f64::consts::TAU / 16384.0;
+pub const ENCODER_STEP: f64 = std::f64::consts::TAU / 16384.0;
 // От команды до отсчёта проходит несколько тактов. Сравниваем с предыдущей
 // позой, чтобы контур не пытался компенсировать запаздывание на каждом переезде.
 const DELAY: usize = 4;
 const DEAD_BAND: f64 = ENCODER_STEP;
-const LIMIT: f64 = 0.65 * std::f64::consts::PI / 180.0;
+pub const LIMIT: f64 = 0.65 * std::f64::consts::PI / 180.0;
 const SLEW: f64 = 1.0 * std::f64::consts::PI / 180.0;
 
 #[derive(Default)]

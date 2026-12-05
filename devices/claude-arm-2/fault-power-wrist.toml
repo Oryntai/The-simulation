@@ -1,0 +1,6 @@
+[[fault]]
+id = "power-wrist"
+target = "power:рука/запястье-power"
+kind = "power_off"
+at_ns = 25000000000
+source = "Одиночный отказ в фазе режима налива, по журналу номинала A."

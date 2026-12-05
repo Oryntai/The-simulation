@@ -39,6 +39,14 @@ const WEIGH_SETTLE: f64 = 0.35;
 const VERIFY_S: f64 = 1.10;
 /// Запас наведения: примерно 2–3 пикселя верхней камеры на рабочей глубине.
 const MUG_POSITION_MARGIN: f64 = 0.007;
+/// Срок команды и обратной связи в контракте шины (пять тактов компьютера).
+const BUS_AGE_NS: u64 = 20_000_000;
+/// Два периода D405, экспозиция 8 мс, доставка 30 мс, такт компьютера и задержка шины.
+const FRAME_AGE_NS: u64 = 2 * 33_333_334 + 8_000_000 + 30_000_000 + 4_000_000 + 1_200_000;
+/// Запас на отставание за срок команды при пределе скорости отсечки 8 рад/с.
+const TRACKING_LIMIT: f64 = 8.0 * BUS_AGE_NS as f64 * 1e-9;
+/// Короткий перезапуск: срок контрольной точки налитой массы и места постановки.
+const CHECKPOINT_AGE_NS: u64 = 100_000_000;
 
 #[derive(Deserialize)]
 struct Config {
@@ -52,6 +60,8 @@ struct Config {
     dump: Option<String>,
     #[serde(default)]
     overhead: Option<V3>,
+    #[serde(default)]
+    fault_monitor: bool,
     program: Vec<Skill>,
 }
 
@@ -232,6 +242,8 @@ struct Inputs {
     torque: [SignalId; 3],
     camera: SignalId,
     overhead: Option<SignalId>,
+    echo: Option<SignalId>,
+    checkpoint: Option<[SignalId; 6]>,
 }
 
 struct Outputs {
@@ -243,6 +255,76 @@ struct Outputs {
     stage: ChannelId,
     /// Что увидела камера: бутылка x, y и кружка x, y.
     seen: [ChannelId; 4],
+    safety: Option<[ChannelId; 6]>,
+    checkpoint: Option<[ChannelId; 6]>,
+}
+
+#[derive(Default)]
+struct Safety {
+    last_tick: Option<u64>,
+    boot: u64,
+    latched: bool,
+    blocked: bool,
+    loaded: bool,
+    halt: bool,
+    recovery: Option<Recovery>,
+    unknown_grip: bool,
+    shoulder: Option<ShoulderRecovery>,
+    shoulder_flow_error: Option<(u64, f64)>,
+}
+
+const SHOULDER: usize = 1;
+const MAXON_RATE: f64 = 3.0;
+// При медленном ходе в потоке остаётся поправка внешнего контура
+// плюс максимально возможное запаздывание плеча на один такт.
+const SHOULDER_FLOW_ERROR: f64 = pose_feedback::LIMIT + MAXON_RATE * DT;
+const SHOULDER_DRIFT_NS: u64 = 3 * (DT * 1e9) as u64;
+
+impl Safety {
+    fn shoulder_drifting(&mut self, now: u64, error: Option<f64>) -> bool {
+        let Some(error) = error else {
+            self.shoulder_flow_error = None;
+            return false;
+        };
+        let (then, prior) = *self.shoulder_flow_error.get_or_insert((now, error));
+        let elapsed = now.saturating_sub(then);
+        if elapsed < SHOULDER_DRIFT_NS {
+            return false;
+        }
+        self.shoulder_flow_error = Some((now, error));
+        // В установившемся потоке сравниваем рост ошибки, чтобы не ждать
+        // исчерпания всего позиционного допуска при свободном оседании.
+        elapsed <= BUS_AGE_NS
+            && error.abs() > 6.0 * pose_feedback::ENCODER_STEP
+            && (error - prior) * error.signum() > 4.0 * pose_feedback::ENCODER_STEP
+    }
+}
+
+// Момент AK60-6 на выходе передачи. Поворот кисти ограничен 6 А, две другие оси — 9 А.
+const AK60_NM_PER_A: f64 = 0.078 * 6.0 * 0.9;
+
+struct ShoulderRecovery {
+    payload: f64,
+    torque_margin: f64,
+    dry_angle: f64,
+    cut_since: f64,
+    speed: f64,
+    cutting: bool,
+    estimate_allowed: bool,
+    reported_hold: bool,
+    last_shoulder: Option<(f64, f64)>,
+}
+
+/// Выпрямление по измеренной позе при потере памяти процесса.
+struct Recovery {
+    tcp: V3,
+    upright: Mat,
+    axis: V3,
+    angle: f64,
+    speed: f64,
+    dry_angle: f64,
+    lifted: bool,
+    path: Option<Path>,
 }
 
 struct Kent {
@@ -274,6 +356,7 @@ struct Kent {
     since: f64,
     started: bool,
     q_cmd: [f64; 6],
+    shoulder_setpoint: Option<f64>,
     grip: f64,
     path: Option<Path>,
     /// Поза бутылки для наклона и направление к кружке после повторного обзора.
@@ -291,6 +374,7 @@ struct Kent {
     /// Губа: прошлый отсчёт энкодера и сглаженная скорость.
     jaw_prev: Option<(f64, f64)>,
     jaw_speed: f64,
+    safety: Safety,
 }
 
 fn overhead_rotation() -> Mat {
@@ -341,6 +425,7 @@ impl Kent {
             since: 0.0,
             started: false,
             q_cmd: [0.0; 6],
+            shoulder_setpoint: None,
             grip: 0.0,
             path: None,
             carry: None,
@@ -355,6 +440,7 @@ impl Kent {
             open_limit: None,
             jaw_prev: None,
             jaw_speed: 0.0,
+            safety: Safety::default(),
         }
     }
 
@@ -378,6 +464,11 @@ impl Kent {
     }
 
     fn next_skill(&mut self, t: f64) {
+        match self.program.get(self.index) {
+            Some(Skill::Grip { .. }) => self.safety.loaded = true,
+            Some(Skill::Open { .. }) => self.safety.loaded = false,
+            _ => {}
+        }
         let what = match self.program.get(self.index) {
             Some(Skill::Weigh { .. }) => format!("взвешено {:.1} г", self.mass.map_or(f64::NAN, |m| m.kg) * 1000.0),
             Some(Skill::Tare { .. }) => {
@@ -496,6 +587,10 @@ impl Kent {
 
     /// Запас по низу бутылки и стенке кружки вдоль проверяемого пути.
     fn pour_clearance(&self, q: &[f64; 6], mug: Mug) -> bool {
+        self.pour_clearance_with_margin(q, mug, 0.005)
+    }
+
+    fn pour_clearance_with_margin(&self, q: &[f64; 6], mug: Mug, margin: f64) -> bool {
         let (tcp, r) = self.geometry.forward(q);
         let axis = [r[0][1], r[1][1], r[2][1]];
         let bottom = self.spec.mouth_above_grasp - self.spec.height;
@@ -504,9 +599,9 @@ impl Kent {
             let p = add(tcp, scale(axis, h));
             let at_neck = h == self.spec.mouth_above_grasp;
             let radius = if at_neck { 0.014 } else { self.spec.radius };
-            p[2] - vertical_radius > 0.005
-                && (p[2] - radius > mug.rim_z + 0.005
-                    || distance_xy([p[0], p[1]], mug.center) > mug.outer + radius + 0.005)
+            p[2] - vertical_radius > margin
+                && (p[2] - radius > mug.rim_z + margin
+                    || distance_xy([p[0], p[1]], mug.center) > mug.outer + radius + margin)
         })
     }
 
@@ -707,6 +802,295 @@ impl Kent {
         // Верхняя оценка объёма: сухая цель остаётся действительной при ошибке весов.
         state.transition_angle = self.bottle.theta_for_head(state.launch_upper, -0.012).min(state.theta);
         self.note(t, &format!("аварийная отсечка Cut → Upright: {reason}"));
+    }
+
+    fn latch(&mut self, t: f64, reason: &str) {
+        if !self.safety.latched {
+            self.note(t, &format!("защёлка безопасности: {reason}"));
+        }
+        self.safety.latched = true;
+        self.skip_pour = true;
+        self.open_limit = None;
+    }
+
+    fn begin_shoulder_recovery(&mut self, t: f64, missing: bool, upper: f64) {
+        self.latch(t, if missing { "нет отсчётов энкодера плеча" } else { "плечо потеряло слежение" });
+        self.safety.halt = true;
+        self.safety.blocked = false;
+        self.safety.recovery = None;
+        self.pose_feedback = PoseFeedback::default();
+        self.pour = None;
+        self.safety.shoulder = Some(ShoulderRecovery {
+            payload: upper * self.spec.density + self.spec.empty_kg,
+            torque_margin: G * self.spec.grasp_mass_moment(),
+            dry_angle: self.bottle.theta_for_head(upper, -0.012),
+            cut_since: t,
+            speed: 0.0,
+            cutting: true,
+            estimate_allowed: missing,
+            reported_hold: false,
+            last_shoulder: None,
+        });
+        self.note(t, "аварийная отсечка Cut → Upright без движения плечом");
+    }
+
+    fn shoulder_clearance(&self, q: &[f64; 6], mug: Mug, margin: f64) -> bool {
+        let (tcp, r) = self.geometry.forward(q);
+        let up = [r[0][1], r[1][1], r[2][1]];
+        let bottom = self.spec.mouth_above_grasp - self.spec.height;
+        // Три цилиндра корпуса, плечиков и горла из модели столкновений бутылки.
+        [(0.0, 0.195, self.spec.radius), (0.195, 0.235, 0.026), (0.235, self.spec.height, 0.014)]
+            .into_iter().all(|(lo, hi, radius)| {
+                let (mut lo, mut hi) = (lo + bottom, hi + bottom);
+                let vertical_radius = radius * (1.0 - up[2].powi(2)).max(0.0).sqrt();
+                if tcp[2] + (lo * up[2]).min(hi * up[2]) - vertical_radius <= margin {
+                    return false;
+                }
+                let rim = mug.rim_z + margin + vertical_radius - tcp[2];
+                // Ограничиваем участок оси, от которого цилиндр может достать край.
+                if up[2] > 1e-9 {
+                    hi = hi.min(rim / up[2]);
+                } else if up[2] < -1e-9 {
+                    lo = lo.max(rim / up[2]);
+                } else if rim < 0.0 {
+                    return true;
+                }
+                if lo > hi {
+                    return true;
+                }
+                let delta = [mug.center[0] - tcp[0], mug.center[1] - tcp[1], 0.0];
+                let horizontal = [up[0], up[1], 0.0];
+                let h = (dot(delta, horizontal) / dot(horizontal, horizontal).max(1e-12)).clamp(lo, hi);
+                let separation = sub(delta, scale(horizontal, h));
+                let distance = norm(separation);
+                if distance <= mug.outer + margin {
+                    return false;
+                }
+                let radial = radius * (1.0 - (dot(separation, up) / distance).powi(2)).max(0.0).sqrt();
+                distance > mug.outer + margin + radial
+            })
+    }
+
+    fn shoulder_recovery_step(&mut self, t: f64, mut q: [f64; 6], missing: bool) -> Option<[f64; 6]> {
+        let mut state = self.safety.shoulder.take()?;
+        let result = self.shoulder_target(t, &mut state, &mut q, missing);
+        self.safety.shoulder = Some(state);
+        result.then_some(q)
+    }
+
+    fn shoulder_target(&mut self, t: f64, state: &mut ShoulderRecovery, q: &mut [f64; 6], missing: bool) -> bool {
+        let (Some(mug), Some(setpoint)) = (self.mug, self.shoulder_setpoint) else { return false };
+        if missing {
+            if !state.estimate_allowed {
+                return false;
+            }
+            q[SHOULDER] = setpoint;
+        }
+        let tau = self.arm.gravity(q, state.payload, &self.geometry);
+        let shoulder_error = if missing {
+            self.arm.half_gap[SHOULDER] + (tau[SHOULDER].abs() + state.torque_margin) / self.arm.stiffness[SHOULDER]
+        } else { 0.0 };
+        // Когда энкодер доступен, учитываем оседание за время доставки команды.
+        let lead = 0.5 * BUS_AGE_NS as f64 * 1e-9;
+        let previous = std::mem::replace(&mut state.last_shoulder, (!missing).then_some((t, q[SHOULDER])));
+        let drift = previous.filter(|(then, _)| !missing && t > *then && t - then <= 2.0 * DT)
+            .map_or(0.0, |(then, angle)| (q[SHOULDER] - angle) * lead / (t - then));
+        let mut predicted = *q;
+        predicted[SHOULDER] += drift;
+        let (_, r) = self.geometry.forward(q);
+        let up = [r[0][1], r[1][1], r[2][1]];
+        let roll = [r[0][2], r[1][2], r[2][2]];
+        let vertical = [0.0, 0.0, 1.0];
+        let tilt = up[2].clamp(-1.0, 1.0).acos();
+        let dry = (state.dry_angle - shoulder_error).max(0.0);
+        if state.cutting && tilt <= dry {
+            state.cutting = false;
+            state.speed = 0.0;
+            self.note(t, "конец аварийной отсечки без движения плечом");
+        }
+        let margin = 0.005 + shoulder_error * (self.geometry.l1 + self.geometry.e_roll
+            + self.geometry.l2b + self.geometry.tcp + self.spec.height);
+
+        // Быстрая отсечка вращением кисти сохраняет центр захвата. Дальше
+        // выпрямляем ось бутылки и при необходимости добавляем подъём локтем.
+        let projected = sub(vertical, scale(roll, roll[2]));
+        let roll_error = dot(cross(up, projected), roll).atan2(dot(up, projected));
+        let axis = cross(up, vertical);
+        const ROLL_RATE: f64 = 6.0;
+        // При удерживаемом плече сначала идём к сухой границе. Если
+        // отсчёт ещё не пересёк её за время полного поворота кисти,
+        // задаём небольшое превышение против квантования и отставания.
+        let cut_target = if missing && t - state.cut_since < std::f64::consts::PI / ROLL_RATE {
+            dry
+        } else {
+            (dry - 0.75_f64.to_radians()).max(0.0)
+        };
+        let roll_cut = state.cutting && roll_error.abs() > 0.01;
+        let (rate, accel, angle) = if roll_cut {
+            (ROLL_RATE, 150.0, (tilt - cut_target).min(roll_error.abs()))
+        } else {
+            (1.5, 15.0, (tilt - if state.cutting { cut_target } else { 0.0 }).max(0.0))
+        };
+        let speed = (state.speed + accel * DT).min(rate).min((2.0 * accel * angle).sqrt());
+        // Команда может опережать отсчёт на время штатной доставки и слежения.
+        let travel = (speed * (DT + BUS_AGE_NS as f64 * 1e-9)).min(angle);
+        let desired = if roll_cut {
+            matmul(&rot(roll, travel.copysign(roll_error)), &r)
+        } else if norm(axis) > 1e-9 {
+            matmul(&rot(unit(axis), travel), &r)
+        } else { r };
+        // Поиск поднимающего хода локтя в обе стороны от измеренной позы.
+        let elbow_step = MAXON_RATE * (DT + BUS_AGE_NS as f64 * 1e-9);
+        let desired_up = [desired[0][1], desired[1][1], desired[2][1]];
+        let desired_roll = [desired[0][2], desired[1][2], desired[2][2]];
+        let rise_per_rad = self.geometry.tcp * cross(desired_up, desired_roll)[2];
+        let lift = if drift != 0.0 && rise_per_rad.abs() > self.geometry.tcp / 4.0 {
+            // Поворот вокруг оси бутылки сохраняет её наклон, но может поднять
+            // TCP. Упреждаем потерю высоты центра запястья за срок команды
+            // и постоянную времени позиционного контура AK60-6 (1/30 с).
+            let wrist_z = |q: [f64; 6]| self.geometry.h0 + self.geometry.l1 * f64::cos(q[SHOULDER])
+                + (self.geometry.e_roll + self.geometry.l2b) * f64::cos(q[SHOULDER] + q[2]);
+            let descent = (wrist_z(*q) - wrist_z(predicted)).max(0.0) / lead;
+            (descent * (BUS_AGE_NS as f64 * 1e-9 + 1.0 / 30.0) / rise_per_rad).clamp(-0.08, 0.08)
+        } else { 0.0 };
+        for twist in [lift, 0.0, -0.04, 0.04, -0.08, 0.08] {
+            let target = matmul(&rot(desired_up, twist), &desired);
+            for elbow in [0.0, -0.5, 0.5, -1.0, 1.0] {
+                let mut near = predicted;
+                near[2] += elbow * elbow_step;
+                if !self.geometry.joint_within(2, near[2]) {
+                    continue;
+                }
+                let Some(goal) = self.geometry.wrist(&target, &near) else { continue };
+                if (2..6).any(|i| (goal[i] - q[i]).abs() > TRACKING_LIMIT)
+                    || !(0..=4).all(|i| {
+                        let s = f64::from(i) / 4.0;
+                        let along = std::array::from_fn(|j| q[j] + s * (goal[j] - q[j]));
+                        if missing {
+                            self.pour_clearance_with_margin(&along, mug, margin)
+                        } else {
+                            self.shoulder_clearance(&along, mug, margin)
+                        }
+                    })
+                {
+                    continue;
+                }
+                let load = self.arm.gravity(&goal, state.payload, &self.geometry);
+                let bare = self.arm.gravity(&goal, 0.0, &self.geometry);
+                if (3..6).any(|i| load[i].abs().max(bare[i].abs()) + state.torque_margin
+                    >= AK60_NM_PER_A * if i == 5 { 6.0 } else { 9.0 })
+                {
+                    continue;
+                }
+                self.q_cmd[SHOULDER] = goal[SHOULDER];
+                self.q_cmd[2..].copy_from_slice(&goal[2..]);
+                state.speed = speed;
+                state.reported_hold = false;
+                return true;
+            }
+        }
+        if !state.reported_hold {
+            self.note(t, &format!(
+                "нет шага выпрямления: плечо {:.2}° ± {:.3}°, локоть {:.2}°, наклон {:.2}°, груз до {:.3} кг, момент запястья {:.2} Н·м + запас {:.2} Н·м",
+                q[SHOULDER].to_degrees(), shoulder_error.to_degrees(), q[2].to_degrees(), tilt.to_degrees(),
+                state.payload, tau[4].abs(), state.torque_margin));
+            state.reported_hold = true;
+        }
+        false
+    }
+
+    fn begin_recovery(&mut self, t: f64, q: [f64; 6]) {
+        self.q_meas = q;
+        self.q_cmd = q;
+        self.pose_feedback = PoseFeedback::default();
+        self.path = None;
+        self.look = None;
+        if let Some((state, carry)) = self.pour.as_mut().zip(self.carry.as_ref()) {
+            let (tcp, r) = self.geometry.forward(&q);
+            let up = |r: &Mat| [r[0][1], r[1][1], r[2][1]];
+            state.theta = dot(up(&r), up(carry)).clamp(-1.0, 1.0).acos();
+            state.omega = 0.0;
+            state.cut_from = Some(tcp);
+            state.path = None;
+            state.lifted = false;
+            self.emergency_cut(t, "возврат по свежим энкодерам");
+            return;
+        }
+        self.pour = None;
+        self.carry = None;
+        if !self.safety.loaded {
+            self.safety.halt = true;
+            return;
+        }
+        let (tcp, r) = self.geometry.forward(&q);
+        let up = [r[0][1], r[1][1], r[2][1]];
+        let vertical = [0.0, 0.0, 1.0];
+        let axis = cross(vertical, up);
+        let angle = dot(vertical, up).clamp(-1.0, 1.0).acos();
+        self.safety.halt = self.frame.is_none();
+        if !self.safety.halt && let Some(pour) = self.program.iter().position(|s| matches!(s, Skill::Pour { .. })) {
+            // После выпрямления исполнится только хвост с проверенным местом постановки.
+            self.index = self.index.max(pour + 1);
+            self.since = t;
+        }
+        if angle > 0.75_f64.to_radians() && norm(axis) > 1e-6 {
+            let axis = unit(axis);
+            let upright = matmul(&rot(axis, -angle), &r);
+            // Сначала пересечь границу сухого горла. Полный выпрямляющий ход
+            // вокруг неподвижного TCP может вывести запястье к сингулярности.
+            let full = self.bottle.capacity();
+            let upper = self.filtered.filter(|mass| *mass >= self.spec.empty_kg).map_or(full, |mass| {
+                ((mass - self.spec.empty_kg).max(0.0) / self.spec.density + 0.02 / (G * self.spec.density)).min(full)
+            });
+            let dry_angle = self.bottle.theta_for_head(upper, -0.012).min(angle);
+            self.safety.recovery = Some(Recovery {
+                tcp, upright, axis, angle, speed: 0.0, dry_angle, lifted: false, path: None,
+            });
+            self.note(t, "аварийная отсечка Cut → Upright по измеренной позе");
+        } else if self.safety.halt {
+            self.note(t, "вертикальное удержание: место постановки не подтверждено");
+        }
+    }
+
+    fn recovery_step(&mut self, t: f64) -> Result<(), String> {
+        let mut state = self.safety.recovery.take().expect("задано выпрямление");
+        let cutting = (state.angle - state.dry_angle).abs() >= 1e-4 || state.speed.abs() >= 0.05;
+        if cutting {
+            let (angle, speed) = approach_angle(state.angle, state.speed, state.dry_angle, 8.0, 150.0, DT);
+            let r = matmul(&rot(state.axis, angle), &state.upright);
+            let q = self.geometry.inverse(state.tcp, &r, &self.q_cmd)?;
+            // Даём внутренним приводам догнать команду, пока есть запас до
+            // порога слежения. Следующий шаг снова требует свежих энкодеров.
+            if q.iter().zip(self.q_meas).all(|(goal, actual)| (goal - actual).abs() < TRACKING_LIMIT / 2.0) {
+                self.q_cmd = q;
+                state.angle = angle;
+                state.speed = speed;
+            }
+        } else {
+            if state.path.is_none() {
+                let (p, r) = self.geometry.forward(&self.q_cmd);
+                state.path = Some(if state.lifted {
+                    let toward = cross(state.axis, [0.0, 0.0, 1.0]);
+                    let mut tcp = sub(p, scale(toward, 0.05));
+                    tcp[2] = tcp[2].max(0.20);
+                    let q1 = self.geometry.inverse(tcp, &state.upright, &self.q_cmd)?;
+                    Path::Joint { q0: self.q_cmd, q1, t0: t, dur: 2.5 }
+                } else {
+                    Path::Line { p0: p, r0: r, p1: add(p, [0.0, 0.0, 0.08]), r1: r, t0: t, dur: 1.2 }
+                });
+            }
+            if self.follow(state.path.as_ref().expect("путь задан"), t)? {
+                if state.lifted {
+                    self.note(t, "бутылка выпрямлена после перезапуска");
+                    self.since = t;
+                    return Ok(());
+                }
+                state.lifted = true;
+                state.path = None;
+            }
+        }
+        self.safety.recovery = Some(state);
+        Ok(())
     }
 
     fn pour_step(&mut self, t: f64, wrench: Option<Wrench>, raw_mass: Option<f64>) -> Result<bool, String> {
@@ -1256,25 +1640,48 @@ impl Kent {
 
 impl Controller for Kent {
     fn step(&mut self, observation: &Observation, _rng: &mut Rng) -> Result<Command, ControlError> {
+        let now = observation.time.0;
         let t = observation.time.as_secs();
-        let read = |id: SignalId| observation.latest(id);
-        let mut q = [0.0; 6];
-        for (j, id) in self.inputs.joints.iter().enumerate() {
-            match read(*id) {
-                Some(v) => q[j] = v,
-                None => return Ok(Command { targets: vec![] }),
-            }
-        }
+        let read = |id: SignalId| observation.latest(id).filter(|v| v.is_finite());
+        let q = self.inputs.joints.map(read);
+        let jaw = read(self.inputs.jaw);
         let axes = |[x, y, z]: [SignalId; 3]| Some([read(x)?, read(y)?, read(z)?]);
         let force = axes(self.inputs.force);
         let wrench = force.zip(axes(self.inputs.torque)).map(|(force, torque)| Wrench { force, torque });
-        let jaw = read(self.inputs.jaw).unwrap_or(0.0);
-        if !self.started {
-            self.started = true;
-            self.q_cmd = q;
-            self.since = t;
+        let last = self.safety.last_tick.replace(now);
+        if last.is_none() {
+            self.safety.boot = now;
+            if now > BUS_AGE_NS {
+                self.latch(t, "пуск после начала опыта, состояние программы потеряно");
+                self.safety.unknown_grip = true;
+                self.safety.halt = true;
+            }
         }
-        self.q_meas = q;
+        let feedback = q.iter().all(Option::is_some) && jaw.is_some();
+        if !self.started && !self.safety.latched && now <= BUS_AGE_NS && !feedback {
+            return Ok(Command::default());
+        }
+        if self.safety.unknown_grip && feedback
+            && let Some(ids) = self.inputs.checkpoint
+            && let [Some(current), Some(x), Some(y), Some(heading), Some(payload), Some(saved)] = ids.map(read)
+            && (0.0..=CHECKPOINT_AGE_NS as f64 * 1e-9).contains(&(t - saved))
+        {
+            self.safety.unknown_grip = false;
+            self.safety.loaded = current > 0.0;
+            self.grip = current;
+            // Геометрия губ: раскрытие около 95 мм, бутылка 80 мм, ход до упора 30 мм.
+            // Отсекаем обе крайние зоны с учётом изгиба подушек и изменения диаметра.
+            if self.safety.loaded && jaw.is_some_and(|x| (0.008..=0.026).contains(&x)) {
+                let (sin, cos) = heading.sin_cos();
+                self.frame = Some(PickupFrame { origin: [x, y], a: [cos, sin, 0.0], across: [-sin, cos, 0.0] });
+                self.filtered = Some(payload);
+                self.safety.halt = false;
+                self.safety.blocked = true;
+                self.note(t, "по контрольной точке подтверждены ток хвата и место постановки");
+            } else {
+                self.note(t, "постановка заблокирована: захват бутылки не подтверждён по ходу губы");
+            }
+        }
         if let Some(frame) = observation.frame(self.inputs.camera)
             && frame.valid
             && frame.format == PixelFormat::DepthMm16
@@ -1287,6 +1694,75 @@ impl Controller for Kent {
             && self.overhead_depth.as_ref().is_none_or(|(c, _)| *c != frame.captured.0)
         {
             self.overhead_depth = Some((frame.captured.0, Arc::clone(&frame.data)));
+        }
+        let angles = q.map(|v| v.unwrap_or_default());
+        let echo_stale = self.inputs.echo.is_some_and(|id| now - self.safety.boot > BUS_AGE_NS
+            && read(id).is_none_or(|stamp| t - stamp > BUS_AGE_NS as f64 * 1e-9));
+        let lost_request = last.is_some_and(|last| now.saturating_sub(last) > BUS_AGE_NS);
+        let tracking_lost = feedback && self.safety.loaded && self.started
+            && angles.iter().zip(self.q_cmd).any(|(actual, desired)| (actual - desired).abs() > TRACKING_LIMIT);
+        let missing_shoulder = q[SHOULDER].is_none();
+        let others_ready = jaw.is_some() && q.iter().enumerate()
+            .all(|(i, v)| i == SHOULDER || v.is_some_and(|a| (a - self.q_cmd[i]).abs() <= TRACKING_LIMIT));
+        let in_flow = self.pour.as_ref().is_some_and(|p| p.stage == Stage::Flow);
+        let shoulder_limit = if in_flow { SHOULDER_FLOW_ERROR } else { TRACKING_LIMIT };
+        let shoulder_error = angles[SHOULDER] - self.q_cmd[SHOULDER];
+        let drift = if self.inputs.echo.is_some() && in_flow && feedback && !echo_stale && !lost_request {
+            Some(shoulder_error)
+        } else { None };
+        let shoulder_lost = self.safety.shoulder_drifting(now, drift)
+            || missing_shoulder || shoulder_error.abs() > shoulder_limit;
+        if self.inputs.echo.is_some() && !self.safety.latched
+            && self.safety.loaded && self.started && self.shoulder_setpoint.is_some()
+            && !echo_stale && !lost_request && shoulder_lost && others_ready
+            && let Some(pour) = &self.pour
+            && matches!(pour.stage, Stage::Tilt | Stage::Flow | Stage::Cut | Stage::Settle | Stage::Upright)
+        {
+            let upper = if pour.stage == Stage::Tilt { pour.launch_upper } else {
+                (pour.volume + pour.volume_margin).min(pour.launch_upper)
+            };
+            self.begin_shoulder_recovery(t, missing_shoulder, upper);
+        }
+        if self.safety.shoulder.is_some() {
+            let measured = if !echo_stale && !lost_request && others_ready {
+                self.shoulder_recovery_step(t, angles, missing_shoulder)
+            } else { None };
+            return Ok(self.command(t, measured, jaw));
+        }
+        let blocked = !feedback || echo_stale || tracking_lost;
+        if blocked || lost_request {
+            let reason = if !feedback { "пропала обратная связь энкодера" }
+                else if echo_stale { "срок подтверждения шины истёк" }
+                else if tracking_lost { "превышена ошибка слежения сустава" }
+                else { "пропуск запросов шины" };
+            if self.safety.latched && !self.safety.blocked {
+                self.note(t, &format!("движение остановлено: {reason}"));
+            }
+            self.latch(t, reason);
+            self.safety.blocked = true;
+        }
+        let frame_stale = self.safety.loaded && !self.skip_pour
+            && self.program[self.index.min(self.program.len())..].iter().any(|skill| matches!(skill, Skill::Pour { .. }))
+            && (self.depth.as_ref().is_none_or(|(captured, _)| now.saturating_sub(*captured) > FRAME_AGE_NS)
+                || self.inputs.overhead.is_some() && self.overhead_depth.as_ref().is_none_or(|(captured, _)| now.saturating_sub(*captured) > FRAME_AGE_NS));
+        if frame_stale {
+            self.latch(t, "истёк срок кадра глубины");
+            self.safety.blocked = true;
+        }
+        if blocked || self.safety.unknown_grip {
+            return Ok(self.command(t, None, None));
+        }
+        let q = angles;
+        let jaw = jaw.expect("проверена обратная связь");
+        if !self.started {
+            self.started = true;
+            self.q_cmd = q;
+            self.since = t;
+        }
+        self.q_meas = q;
+        if self.safety.blocked {
+            self.safety.blocked = false;
+            self.begin_recovery(t, q);
         }
         let raw_mass = force.and_then(|f| self.mass_of(self.world_force(&q, f)[2]));
         // Фильтр весов в движении; статические окна используют исходные отсчёты.
@@ -1305,28 +1781,56 @@ impl Controller for Kent {
             self.jaw_speed += alpha * (raw - self.jaw_speed);
         }
         self.jaw_prev = Some((jaw, t));
-        if let Err(e) = self.run_skill(t, wrench, raw_mass) {
-            return Err(ControlError::Execution(format!("навык {}: {e}", self.index)));
+        let result = if self.safety.recovery.is_some() {
+            self.recovery_step(t)
+        } else if self.safety.halt {
+            Ok(())
+        } else {
+            self.run_skill(t, wrench, raw_mass)
+        };
+        if let Err(e) = result {
+            if !self.safety.latched {
+                return Err(ControlError::Execution(format!("навык {}: {e}", self.index)));
+            }
+            self.note(t, &format!("безопасный возврат остановлен: {e}"));
+            self.safety.recovery = None;
+            self.safety.halt = true;
+            self.pour = None;
         }
+        Ok(self.command(t, Some(q), Some(jaw)))
+    }
+}
+
+impl Kent {
+    fn command(&mut self, t: f64, measured: Option<[f64; 6]>, jaw: Option<f64>) -> Command {
         // Упреждение просадки: груз — то, что показали весы в руке.
-        let payload = self.filtered.unwrap_or(0.0).max(0.0);
         let stage = self.pour.as_ref().map(|p| p.stage);
-        let track = matches!(stage, Some(Stage::Approach | Stage::Tilt | Stage::Flow));
-        let hold = matches!(stage, Some(Stage::Cut | Stage::Settle));
-        let offset = self.pose_feedback.update(self.q_cmd, q, track, hold);
-        let mut command = self.arm.compensate(&self.q_cmd, payload, &self.geometry);
-        for (angle, correction) in command.iter_mut().zip(offset) {
-            *angle += correction;
+        let mut targets = Vec::new();
+        if let Some(q) = measured {
+            let payload = self.filtered.unwrap_or(0.0).max(0.0);
+            let track = matches!(stage, Some(Stage::Approach | Stage::Tilt | Stage::Flow));
+            let hold = matches!(stage, Some(Stage::Cut | Stage::Settle));
+            if let Some(state) = &self.safety.shoulder {
+                let command = self.arm.compensate(&self.q_cmd, state.payload, &self.geometry);
+                targets.extend((2..6).map(|i| (self.outputs.joints[i], command[i])));
+            } else {
+                let offset = self.pose_feedback.update(self.q_cmd, q, track, hold);
+                let command = self.arm.compensate(&self.q_cmd, payload, &self.geometry);
+                self.shoulder_setpoint = Some(command[SHOULDER] + offset[SHOULDER]);
+                targets.extend(self.outputs.joints.iter().zip(command).zip(offset)
+                    .map(|((&channel, angle), correction)| (channel, angle + correction)));
+            }
         }
-        let mut targets: Vec<_> = self.outputs.joints.iter().zip(command).map(|(c, v)| (*c, v)).collect();
         // Удержание губы в 2 мм от упора: ПД по энкодеру. Приведённая масса губы с ротором около
         // 8.8 кг, 42 Н на ампер: полоса 15 рад/с, затухание 0.7.
-        let grip = match self.open_limit {
-            Some(limit) => (47.0 * (0.002 - jaw) - 4.4 * self.jaw_speed).clamp(-limit, limit),
+        let grip = match self.open_limit.zip(jaw) {
+            Some((limit, jaw)) => (47.0 * (0.002 - jaw) - 4.4 * self.jaw_speed).clamp(-limit, limit),
             None => self.grip,
         };
         self.grip = grip;
-        targets.push((self.outputs.gripper, grip));
+        if !self.safety.unknown_grip {
+            targets.push((self.outputs.gripper, grip));
+        }
         targets.push((self.outputs.mass, self.filtered.unwrap_or(0.0)));
         targets.push((self.outputs.poured, self.poured));
         targets.push((self.outputs.tilt, self.pour.as_ref().map_or(0.0, |p| p.theta)));
@@ -1335,7 +1839,38 @@ impl Controller for Kent {
         let [mx, my] = self.mug.map_or([0.0; 2], |m| m.center);
         let seen = [bx, by, mx, my];
         targets.extend(self.outputs.seen.iter().zip(seen).map(|(c, v)| (*c, v)));
-        Ok(Command { targets })
+        if let Some([echo, safe, phase, captured, shoulder_power, wrist_power]) = self.outputs.safety {
+            let phase_value = match stage {
+                Some(Stage::Approach) => 1.0,
+                Some(Stage::Tilt) => 2.0,
+                Some(Stage::Flow) => 3.0,
+                Some(Stage::Cut) => 4.0,
+                Some(Stage::Settle) => 5.0,
+                Some(Stage::Upright) => 6.0,
+                Some(Stage::Verify) => 7.0,
+                None if self.safety.shoulder.as_ref().is_some_and(|s| s.cutting) => 4.0,
+                None if self.safety.shoulder.is_some() => 6.0,
+                None if self.safety.recovery.as_ref().is_some_and(|s| s.path.is_some() || s.lifted) => 6.0,
+                None if self.safety.recovery.is_some() => 4.0,
+                None => 0.0,
+            };
+            targets.extend([
+                (echo, t),
+                (safe, f64::from(self.safety.latched)),
+                (phase, phase_value),
+                (captured, self.depth.as_ref().map_or(0.0, |(ns, _)| *ns as f64 * 1e-9)),
+                (shoulder_power, 1.0),
+                (wrist_power, 1.0),
+            ]);
+        }
+        if let Some(checkpoint) = self.outputs.checkpoint && !self.safety.unknown_grip {
+            let (origin, heading) = self.frame.map_or(([0.0, 0.0], 0.0), |f| (f.origin, f.a[1].atan2(f.a[0])));
+            let current = if self.safety.loaded { grip.max(0.0) } else { 0.0 };
+            targets.extend(checkpoint.into_iter().zip([
+                current, origin[0], origin[1], heading, self.filtered.unwrap_or(0.0), t,
+            ]));
+        }
+        Command { targets }
     }
 }
 
@@ -1350,8 +1885,57 @@ impl Args {
     }
 }
 
+/// Контрольная точка на стороне приёмника, отдельно от процесса программы.
+struct Checkpoint {
+    inputs: [SignalId; 6],
+    outputs: [ChannelId; 6],
+    saved: Option<[f64; 6]>,
+}
+
+impl Controller for Checkpoint {
+    fn step(&mut self, observation: &Observation, _rng: &mut Rng) -> Result<Command, ControlError> {
+        if let [Some(a), Some(x), Some(y), Some(heading), Some(mass), Some(t)] =
+            self.inputs.map(|id| observation.latest(id))
+        {
+            self.saved = Some([a, x, y, heading, mass, t]);
+        }
+        Ok(Command {
+            targets: self.saved.map_or_else(Vec::new, |saved| self.outputs.into_iter().zip(saved).collect()),
+        })
+    }
+}
+
+fn checkpoint_worker(mut args: Args) -> Result<(), Box<dyn Error>> {
+    let limit: u32 = args.num("размер сообщения")?;
+    let age: u64 = args.num("срок сообщения")?;
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for _ in 0..6 {
+        let id = SignalId(args.num("номер входа")?);
+        let name = args.take("имя входа")?;
+        let unit = args.take("единица входа")?;
+        inputs.push(InputChannel { id, name, unit: unit.clone(), kind: InputKind::Scalar { max_age_ns: age } });
+        outputs.push(OutputChannel {
+            id: ChannelId(args.num("номер выхода")?), name: args.take("имя выхода")?,
+            unit, max_age_ns: age,
+        });
+    }
+    let memory = Checkpoint {
+        inputs: std::array::from_fn(|i| inputs[i].id),
+        outputs: std::array::from_fn(|i| outputs[i].id),
+        saved: None,
+    };
+    let contract = ControlContract::new(inputs, outputs)?;
+    serve_worker(io::stdin().lock(), io::stdout().lock(), &contract, limit, memory)?;
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let mut a = Args(std::env::args().skip(1).collect::<Vec<_>>().into_iter());
+    if a.0.as_slice().first().is_some_and(|arg| arg == "--checkpoint") {
+        a.take("ключ")?;
+        return checkpoint_worker(a);
+    }
     // Сверка модели без платформы: --gravity <программа JSON> q1..q6 груз.
     if std::env::args().nth(1).as_deref() == Some("--gravity") {
         a.take("ключ")?;
@@ -1417,6 +2001,39 @@ fn run() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+    let (echo, safety, checkpoint_in, checkpoint_out) = if config.fault_monitor {
+        let id = SignalId(a.num("номер эха")?);
+        channels.push(InputChannel {
+            id, name: a.take("имя эха")?, unit: a.take("единица эха")?,
+            kind: InputKind::Scalar { max_age_ns: in_age },
+        });
+        let mut diagnostics = [ChannelId(0); 6];
+        for channel in &mut diagnostics {
+            let id = ChannelId(a.num("номер выхода защиты")?);
+            outputs.push(OutputChannel {
+                id, name: a.take("имя выхода защиты")?, unit: a.take("единица выхода защиты")?, max_age_ns: out_age,
+            });
+            *channel = id;
+        }
+        let mut checkpoint_in = [SignalId(0); 6];
+        let mut checkpoint_out = [ChannelId(0); 6];
+        for (input, output) in checkpoint_in.iter_mut().zip(&mut checkpoint_out) {
+            *input = SignalId(a.num("номер входа контрольной точки")?);
+            channels.push(InputChannel {
+                id: *input, name: a.take("имя входа контрольной точки")?,
+                unit: a.take("единица входа контрольной точки")?,
+                kind: InputKind::Scalar { max_age_ns: CHECKPOINT_AGE_NS },
+            });
+            *output = ChannelId(a.num("номер выхода контрольной точки")?);
+            outputs.push(OutputChannel {
+                id: *output, name: a.take("имя выхода контрольной точки")?,
+                unit: a.take("единица выхода контрольной точки")?, max_age_ns: out_age,
+            });
+        }
+        (Some(id), Some(diagnostics), Some(checkpoint_in), Some(checkpoint_out))
+    } else {
+        (None, None, None, None)
+    };
     if a.0.next().is_some() {
         return Err("лишние параметры".into());
     }
@@ -1428,6 +2045,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             torque: [ids[10], ids[11], ids[12]],
             camera,
             overhead,
+            echo,
+            checkpoint: checkpoint_in,
     };
     let outputs = Outputs {
             joints: std::array::from_fn(|i| out_ids[i]),
@@ -1437,6 +2056,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             tilt: out_ids[9],
             stage: out_ids[10],
             seen: [out_ids[11], out_ids[12], out_ids[13], out_ids[14]],
+            safety,
+            checkpoint: checkpoint_out,
     };
     let kent = Kent::new(config, inputs, outputs);
     serve_worker(io::stdin().lock(), io::stdout().lock(), &contract, limit, kent)
@@ -1457,16 +2078,61 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    #[test]
-    fn подход_выбирается_по_видимой_кружке() {
+    fn test_controller() -> Kent {
         let args = include_str!("../../control.toml").lines().find_map(|l| l.strip_prefix("args = ")).unwrap();
         let args: Vec<String> = serde_json::from_str(args).unwrap();
         let config: Config = serde_json::from_str(&args[args.len() - 6]).unwrap();
         let sig = SignalId(0);
         let ch = ChannelId(0);
-        let mut kent = Kent::new(config,
-            Inputs { joints: [sig; 6], jaw: sig, force: [sig; 3], torque: [sig; 3], camera: sig, overhead: Some(sig) },
-            Outputs { joints: [ch; 6], gripper: ch, mass: ch, poured: ch, tilt: ch, stage: ch, seen: [ch; 4] });
+        Kent::new(config,
+            Inputs { joints: [sig; 6], jaw: sig, force: [sig; 3], torque: [sig; 3], camera: sig, overhead: Some(sig), echo: None, checkpoint: None },
+            Outputs { joints: std::array::from_fn(|i| ChannelId(i as u32 + 1)), gripper: ChannelId(7),
+                mass: ch, poured: ch, tilt: ch, stage: ch, seen: [ch; 4], safety: None, checkpoint: None })
+    }
+
+    #[test]
+    fn обнаружение_оседания_плеча_переживает_квантование_и_пропуск() {
+        let mut safety = Safety::default();
+        let step = pose_feedback::ENCODER_STEP;
+        let tick_ns = (DT * 1e9) as u64;
+        for tick in 0..12 {
+            let error = if tick % 2 == 0 { -step } else { step };
+            assert!(!safety.shoulder_drifting(tick * tick_ns, Some(error)));
+        }
+        assert!(!safety.shoulder_drifting(12 * tick_ns, None));
+        assert!(!safety.shoulder_drifting(13 * tick_ns, Some(2.0 * step)));
+        assert!(safety.shoulder_drifting(16 * tick_ns, Some(8.0 * step)));
+    }
+
+    #[test]
+    fn при_обрыве_энкодера_плеча_бутылка_выпрямляется_на_исправных_осях() {
+        let mut kent = test_controller();
+        kent.mug = Some(Mug { center: [0.45, 0.10], rim_z: 0.095, radius: 0.037, outer: 0.041 });
+        let mut q = [-15.4, 67.2, 107.3, -15.4, -84.9, 11.7].map(f64::to_radians);
+        kent.shoulder_setpoint = Some(q[SHOULDER]);
+        kent.q_cmd = q;
+        kent.grip = 0.8;
+        kent.begin_shoulder_recovery(0.0, true, 0.00093);
+        for tick in 1..=2000 {
+            let t = f64::from(tick) * DT;
+            let measured = kent.shoulder_recovery_step(t, q, true);
+            let cmd = kent.command(t, measured, Some(0.015));
+            assert!(cmd.targets.contains(&(kent.outputs.gripper, 0.8)));
+            assert!(!cmd.targets.iter().any(|(ch, _)| *ch == kent.outputs.joints[SHOULDER]));
+            if measured.is_some() {
+                for i in 2..6 {
+                    q[i] += 30.0 * DT * (kent.q_cmd[i] - q[i]);
+                }
+            }
+        }
+        let (_, r) = kent.geometry.forward(&q);
+        assert!(r[2][1] > 2f64.to_radians().cos(), "наклон {:.2}°", r[2][1].acos().to_degrees());
+        assert!(kent.safety.latched && kent.safety.halt && kent.skip_pour);
+    }
+
+    #[test]
+    fn подход_выбирается_по_видимой_кружке() {
+        let mut kent = test_controller();
         let cases = [
             ([0.45, -0.10], [0.45, 0.10], None, false),
             ([0.40, -0.06], [0.50, 0.15], None, false),
