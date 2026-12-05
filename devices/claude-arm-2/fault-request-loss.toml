@@ -1,0 +1,7 @@
+[[fault]]
+id = "request-loss"
+target = "transport:компьютер/request"
+kind = "drop"
+at_ns = 25000000000
+until_ns = 25200000000
+source = "Одиночный отказ в фазе режима налива, по журналу номинала A."

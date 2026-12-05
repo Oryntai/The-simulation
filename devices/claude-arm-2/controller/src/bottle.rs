@@ -100,6 +100,10 @@ impl Bottle {
         Self { rows, height, mouth: p.last().expect("профиль не пуст")[1], discharge: spec.discharge }
     }
 
+    pub fn capacity(&self) -> f64 {
+        self.rows[0].cum[BINS]
+    }
+
     fn surface(&self, theta: f64, volume: f64) -> f64 {
         let t = (theta / std::f64::consts::PI * TILTS as f64).clamp(0.0, TILTS as f64);
         let k = (t.floor() as usize).min(TILTS - 1);

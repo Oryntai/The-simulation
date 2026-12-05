@@ -110,7 +110,7 @@ def arm_model():
     return {"chain": chain, "stiffness": STIFFNESS, "half_gap": HALF_GAP}
 
 
-def config():
+def config(fault=False):
     return {
         "arm": arm_model(),
         "geometry": {"h0": H_YAW + H_SHOULDER, "l1": L1, "e_roll": E_ROLL, "l2b": L2B, "tcp": TCP,
@@ -124,11 +124,18 @@ def config():
                    "shoulder": SHOULDER_PROFILE, "mug_top": [MUG_H - 0.010, MUG_H + 0.013]},
         **({"dump": os.environ["DUMP"]} if os.environ.get("DUMP") else {}),
         **({} if GRIP_TEST else {"overhead": OVERHEAD}),
+        **({"fault_monitor": True} if fault else {}),
         "program": program(),
     }
 
 
-def control():
+FAULT_GOALS = [("эхо шины", "s"), ("защёлка", "1"), ("фаза налива", "1"), ("экспозиция", "s")]
+FAULT_POWER = [(f"{joint}-power", "bool") for joint in ("плечо", "запястье")]
+CHECKPOINT = [("хвата", "A"), ("стола x", "m"), ("стола y", "m"),
+              ("подхода", "rad"), ("массы", "kg"), ("времени", "s")]
+
+
+def control(fault=False):
     inputs = [(f"рука/энкодер-{n}/value", "rad") for n in NAMES] + [("рука/энкодер-схвата/value", "m")]
     inputs += [(f"рука/сила/{a}", "N") for a in "xyz"] + [(f"рука/момент/{a}", "N*m") for a in "xyz"]
     outputs = [(n, "rad") for n in NAMES] + [("схват", "A"), ("масса", "kg"), ("налито", "kg"), ("наклон", "rad"), ("этап", "1")]
@@ -140,10 +147,21 @@ def control():
     args += [f"$input:{camera[0]}", camera[0], camera[1], str(FRAME_AGE), str(FRAME_AGE)]
     for name, unit in outputs:
         args += [f"$output:{name}", name, unit]
-    args.append(json.dumps(config(), ensure_ascii=False, separators=(",", ":")))
+    args.append(json.dumps(config(fault), ensure_ascii=False, separators=(",", ":")))
     overhead = ("верхняя-камера/depth", "mm")
     if not GRIP_TEST:
         args += [f"$input:{overhead[0]}", *overhead, str(FRAME_AGE), str(FRAME_AGE)]
+    if fault:
+        echo = ("рука/эхо шины", "s")
+        inputs.append(echo)
+        args += [f"$input:{echo[0]}", *echo]
+        for name, unit in FAULT_GOALS + FAULT_POWER:
+            args += [f"$output:{name}", name, unit]
+        for field, unit in CHECKPOINT:
+            signal = f"рука/память {field}"
+            inputs.append((signal, unit))
+            output = f"снимок {field}"
+            args += [f"$input:{signal}", signal, unit, f"$output:{output}", output, unit]
     q = lambda s: json.dumps(s, ensure_ascii=False)
     camera_count = 1 if GRIP_TEST else 2
     lines = ["version = 1", "", "[[controller]]", 'name = "компьютер"', 'kind = "external"', "rate_hz = 250",
@@ -156,8 +174,12 @@ def control():
              'source = "Компьютер с Claude по EtherCAT/CAN через USB: задержки 1 ± 0.2 мс — оценка до замера. '
              f'Кадров глубины 424 × 240 × 2 байта: {camera_count}, предел сообщения {MESSAGE // 1024} КиБ."', ""]
     for name, unit in inputs:
+        checkpoint = name.startswith("рука/память ")
+        age = 100_000_000 if checkpoint else 20_000_000
+        source = ("Контрольная точка хранится на стороне приёмника до 100 мс." if checkpoint
+                  else "Опрос по шине 1 кГц, срок пять тактов контроллера.")
         lines += ["[[input]]", 'controller = "компьютер"', f"signal = {q(name)}", f'unit = "{unit}"', 'kind = "scalar"',
-                  "max_age_ns = 20000000", 'source = "Опрос по шине 1 кГц, срок пять тактов контроллера."', ""]
+                  f"max_age_ns = {age}", f'source = "{source}"', ""]
     for camera_input in ([camera] if GRIP_TEST else [camera, overhead]):
         lines += ["[[input]]", 'controller = "компьютер"', f"signal = {q(camera_input[0])}", f'unit = "{camera_input[1]}"', 'kind = "depth_mm16"',
                   f"max_capture_age_ns = {FRAME_AGE}", f"max_delivery_age_ns = {FRAME_AGE}",
@@ -170,10 +192,32 @@ def control():
     lines += ["[[output]]", 'name = "схват"', 'controller = "компьютер"', 'target = "рука/схват"', 'target_kind = "drive"',
               'unit = "A"', 'ack = "рука/привод-схвата/accepted_command"', "max_age_ns = 20000000", 'fallback = "hold"',
               'source = "Ток схвата — сила сжатия. Без свежей команды драйвер держит последний ток."', ""]
-    for name, unit in outputs[7:]:
+    for name, unit in outputs[7:] + (FAULT_GOALS if fault else []):
         lines += ["[[output]]", f'name = "{name}"', 'controller = "компьютер"', f'target = "рука/{name}"',
                   'target_kind = "goal"', f'unit = "{unit}"', "max_age_ns = 20000000",
                   'source = "Что контроллер думает: весы, этап программы и где камера увидела предметы. Только для отчёта."', ""]
+    if fault:
+        memory_args = ["--checkpoint", "4096", "20000000"]
+        for field, unit in CHECKPOINT:
+            staging, saved = f"снимок {field}", f"память {field}"
+            memory_args += [f"$input:рука/{staging}", f"рука/{staging}", unit, f"$output:{saved}", saved]
+            for name, owner in ((staging, "компьютер"), (saved, "память")):
+                lines += ["[[output]]", f'name = "{name}"', f'target = "рука/{name}"', f'controller = "{owner}"',
+                          'target_kind = "goal"', f'unit = "{unit}"', "max_age_ns = 20000000",
+                          'source = "Контрольная точка программы постановки."', ""]
+            lines += ["[[input]]", 'controller = "память"', f'signal = "рука/{staging}"', f'unit = "{unit}"',
+                      'kind = "scalar"', "max_age_ns = 20000000", 'source = "Снимок с компьютера."', ""]
+        lines += ["[[controller]]", 'name = "память"', 'kind = "external"', "rate_hz = 250",
+                  'program = "../../target/release/claude-arm-2-controller"',
+                  f"args = [{', '.join(q(a) for a in memory_args)}]",
+                  "input_latency_ns = 1000000", "output_latency_ns = 1000000", "input_jitter_ns = 0",
+                  "output_jitter_ns = 0", "request_hz = 1000",
+                  "request_max_age_ns = 20000000", "queue_capacity = 16", "max_message_bytes = 4096",
+                  'source = "Память на стороне приёмника сохраняет снимок при перезапуске компьютера."', ""]
+        for name, unit in FAULT_POWER:
+            lines += ["[[output]]", f'name = "{name}"', 'controller = "компьютер"', f'target = "рука/{name}"',
+                      'target_kind = "power"', f'unit = "{unit}"', "max_age_ns = 20000000", "fallback = 1",
+                      'source = "Раздельное питание приводов. Потеря связи сама по себе питание не снимает."', ""]
     return "\n".join(lines)
 
 
@@ -265,7 +309,7 @@ def materials():
     return "\n".join(lines)
 
 
-def case(layout=""):
+def case(layout="", fault=False):
     horizon = int(HORIZON_S * 1e9)
     refuse = layout in ("unreachable", "cut")
     goal = []
@@ -273,7 +317,7 @@ def case(layout=""):
         center = (CUT_MAX_ML + CUT_MIN_ML) / 2
         tolerance = (CUT_MAX_ML - CUT_MIN_ML) / 2
         goal.append(f'goal = {{ vessel = "кружка", ml = {center:.4f}, tolerance_ml = {tolerance:.4f}, at_ns = {horizon - 1_000_000_000} }}')
-    elif not GRIP_TEST and not refuse:
+    elif not GRIP_TEST and not refuse and not fault:
         goal.append(f'goal = {{ vessel = "кружка", ml = {DOSE_ML:.3f}, tolerance_ml = {TOLERANCE_ML}, at_ns = {horizon - 1_000_000_000} }}')
     bottle = {"body": "бутылка/корпус", "bottom_m": [0.0, 0.0, 0.001], "axis": [0.0, 0.0, 1.0], "profile_m": BOTTLE_PROFILE,
               "initial_ml": 1000.0, "rigid_initial": True}
@@ -406,6 +450,83 @@ def acceptance(layout=""):
     return "\n".join(lines)
 
 
+# Секунды от начала номинала A. В 17 с бутылка поднята, в 25 с уже установился поток.
+# Граница снятия блокирует кадры с экспозицией до неё. Она лежит между
+# метками 25.000 и 25.033 с, поэтому блокируется ровно одна экспозиция.
+FAULTS = [
+    ("power-wrist", "power:рука/запястье-power", "power_off", 25.0, None),
+    ("power-shoulder", "power:рука/плечо-power", "power_off", 25.0, None),
+    ("encoder-short", "sensor:рука/энкодер-запястье/value", "drop", 25.0, 25.2),
+    ("encoder-open", "sensor:рука/энкодер-плечо/value", "drop", 25.0, None),
+    ("request-delay", "transport:компьютер/request", "delay", 25.0, 25.2),
+    ("response-delay", "transport:компьютер/response", "delay", 25.0, 25.2),
+    ("request-loss", "transport:компьютер/request", "drop", 25.0, 25.2),
+    ("response-loss", "transport:компьютер/response", "drop", 25.0, 25.2),
+    ("camera-frame", "sensor:рука/камера/depth", "drop", 25.020, 25.030),
+    ("camera-loss", "sensor:рука/камера/depth", "drop", 25.020, 26.020),
+    ("restart-dry", "controller:компьютер", "restart", 17.0, 17.040),
+    ("restart-flow", "controller:компьютер", "restart", 25.0, 25.040),
+]
+
+
+def fault_experiments():
+    """Один физический прогон на режим и путь, с журналом самого опыта."""
+    # По --path платформа исполняет также штатную строку режима и экспортирует
+    # только её. Потеря питания запястья не входит в топологию пути «плечо».
+    # Поэтому расписание каждого одиночного опыта — в его накладке управления.
+    witness = profile("-fault").split("[paths.", 1)
+    modes = ", ".join(json.dumps(name) for name, *_ in FAULTS)
+    profile_head = ["version = 1", f"required_modes = [{modes}]", "joint_state_hz = 1000", "truth_hz = 1000",
+                    "", "[mode_control]"]
+    profile_head += [f'{name} = "fault-{name}.toml"' for name, *_ in FAULTS]
+    profile_head += ["", "[mode_physics]"]
+    profile_head += [f'{name} = {{ case = "case-fault.toml", witness = "бутылка/подъём", journal_hz = 1000 }}'
+                     for name, *_ in FAULTS]
+    readouts = witness[0][witness[0].index("[[readouts]]"):]
+    readouts += "\n".join(readout("бутылка скорость z", "m/s", '{ kind = "velocity", index = 9 }',
+                                  "Вертикальная скорость дна бутылки из MuJoCo."))
+    hops = [(f"channel:рука/{name}", "input", 0, 1_000_000)
+            for name in [FAULT_GOALS[0][0]] + [f"{kind} {field}" for field, _ in CHECKPOINT for kind in ("снимок", "память")]]
+    hops += [("transport:память/request", "input", 1_000_000, 1_000_000),
+             ("transport:память/response", "output", 1_000_000, 4_000_000)]
+    loopback_hops = "\n".join(
+        f'  {{ target = "{target}", direction = "{direction}", delay_ns = {delay}, jitter_ns = 0, '
+        f'receiver_tick_ns = {tick}, source = {{ kind = "derived", reference = "Проводка контрольной точки." }} }},'
+        for target, direction, delay, tick in hops)
+    paths = ("[paths." + witness[1]).replace("hops = [\n", f"hops = [\n{loopback_hops}\n")
+    files = {"control-fault.toml": control(fault=True), "case-fault.toml": case(fault=True),
+             "profile-fault.toml": "\n".join(profile_head + ["", readouts, paths])}
+    task = ["version = 1", 'control = "control-fault.toml"', 'profile = "profile-fault.toml"', ""]
+    for name, target, action, start, end in FAULTS:
+        at_ns = round(start * 1e9)
+        fault = ["[[fault]]", f'id = "{name}"', f'target = "{target}"', f'kind = "{action}"', f"at_ns = {at_ns}"]
+        if end is not None:
+            fault.append(f"until_ns = {round(end * 1e9)}")
+        if action == "delay":
+            fault.append("delay_ns = 60000000")
+        fault += ['source = "Одиночный отказ в фазе режима налива, по журналу номинала A."', ""]
+        files[f"fault-{name}.toml"] = "\n".join(fault)
+        task += ["[[modes]]", f'id = "{name}"', f"horizon_ns = {round(HORIZON_S * 1e9)}",
+                 "before_ns = 100000000", "after_ns = 300000000", "max_gap_ns = 2000000",
+                 'excitation = "толчок"',
+                 'stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, '
+                 f'at_ns = {round(HORIZON_S * 1e9) - 400_000_000}, value = 1.0, comparison_value = 0.0, '
+                 'source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]',
+                 'source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }', ""]
+    # При отсечке дно описывает дугу радиусом GRASP_Z. Проверка падения с
+    # вычетом вращения и проверка подлёта к столу выполняются по CSV.
+    for name, *_ in FAULTS:
+        task += ["[[criteria]]", f'case = {{ path = "плечо", mode = "{name}" }}', "limits = [",
+                 '  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05,'
+                 ' source = { kind = "estimate", reference = "Предел одной капли." } },',
+                 '  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002,'
+                 ' source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },',
+                 '  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0,'
+                 ' source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },', "]", ""]
+    files["acceptance-fault-series.toml"] = "\n".join(task)
+    return files
+
+
 def main():
     files = {f"control{SUFFIX}.toml": control(), f"profile{SUFFIX}.toml": profile(), f"case{SUFFIX}.toml": case(),
              **{f"acceptance{SUFFIX}{'-' + k if k else ''}.toml": acceptance(k) for k in (NOMINAL_LAYOUTS if GRIP_TEST else LAYOUTS)},
@@ -414,8 +535,10 @@ def main():
         for layout in ("unreachable", "cut"):
             files[f"profile-{layout}.toml"] = profile(f"-{layout}", "бутылка/на столе")
             files[f"case-{layout}.toml"] = case(layout)
+        files.update(fault_experiments())
     for name, text in files.items():
-        open(os.path.join(ROOT, name), "w").write(text)
+        with open(os.path.join(ROOT, name), "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
     print(f"записано: {', '.join(files)}; горизонт {HORIZON_S} с")
 
 

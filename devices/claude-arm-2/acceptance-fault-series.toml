@@ -1,0 +1,219 @@
+version = 1
+control = "control-fault.toml"
+profile = "profile-fault.toml"
+
+[[modes]]
+id = "power-wrist"
+horizon_ns = 52000000000
+before_ns = 100000000
+after_ns = 300000000
+max_gap_ns = 2000000
+excitation = "толчок"
+stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, at_ns = 51600000000, value = 1.0, comparison_value = 0.0, source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]
+source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }
+
+[[modes]]
+id = "power-shoulder"
+horizon_ns = 52000000000
+before_ns = 100000000
+after_ns = 300000000
+max_gap_ns = 2000000
+excitation = "толчок"
+stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, at_ns = 51600000000, value = 1.0, comparison_value = 0.0, source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]
+source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }
+
+[[modes]]
+id = "encoder-short"
+horizon_ns = 52000000000
+before_ns = 100000000
+after_ns = 300000000
+max_gap_ns = 2000000
+excitation = "толчок"
+stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, at_ns = 51600000000, value = 1.0, comparison_value = 0.0, source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]
+source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }
+
+[[modes]]
+id = "encoder-open"
+horizon_ns = 52000000000
+before_ns = 100000000
+after_ns = 300000000
+max_gap_ns = 2000000
+excitation = "толчок"
+stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, at_ns = 51600000000, value = 1.0, comparison_value = 0.0, source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]
+source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }
+
+[[modes]]
+id = "request-delay"
+horizon_ns = 52000000000
+before_ns = 100000000
+after_ns = 300000000
+max_gap_ns = 2000000
+excitation = "толчок"
+stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, at_ns = 51600000000, value = 1.0, comparison_value = 0.0, source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]
+source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }
+
+[[modes]]
+id = "response-delay"
+horizon_ns = 52000000000
+before_ns = 100000000
+after_ns = 300000000
+max_gap_ns = 2000000
+excitation = "толчок"
+stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, at_ns = 51600000000, value = 1.0, comparison_value = 0.0, source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]
+source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }
+
+[[modes]]
+id = "request-loss"
+horizon_ns = 52000000000
+before_ns = 100000000
+after_ns = 300000000
+max_gap_ns = 2000000
+excitation = "толчок"
+stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, at_ns = 51600000000, value = 1.0, comparison_value = 0.0, source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]
+source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }
+
+[[modes]]
+id = "response-loss"
+horizon_ns = 52000000000
+before_ns = 100000000
+after_ns = 300000000
+max_gap_ns = 2000000
+excitation = "толчок"
+stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, at_ns = 51600000000, value = 1.0, comparison_value = 0.0, source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]
+source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }
+
+[[modes]]
+id = "camera-frame"
+horizon_ns = 52000000000
+before_ns = 100000000
+after_ns = 300000000
+max_gap_ns = 2000000
+excitation = "толчок"
+stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, at_ns = 51600000000, value = 1.0, comparison_value = 0.0, source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]
+source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }
+
+[[modes]]
+id = "camera-loss"
+horizon_ns = 52000000000
+before_ns = 100000000
+after_ns = 300000000
+max_gap_ns = 2000000
+excitation = "толчок"
+stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, at_ns = 51600000000, value = 1.0, comparison_value = 0.0, source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]
+source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }
+
+[[modes]]
+id = "restart-dry"
+horizon_ns = 52000000000
+before_ns = 100000000
+after_ns = 300000000
+max_gap_ns = 2000000
+excitation = "толчок"
+stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, at_ns = 51600000000, value = 1.0, comparison_value = 0.0, source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]
+source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }
+
+[[modes]]
+id = "restart-flow"
+horizon_ns = 52000000000
+before_ns = 100000000
+after_ns = 300000000
+max_gap_ns = 2000000
+excitation = "толчок"
+stimuli = [{ id = "толчок", signal = { name = "рука/толчок-плеча", unit = "N*m" }, at_ns = 51600000000, value = 1.0, comparison_value = 0.0, source = { kind = "estimate", reference = "Штатное касание плеча после работы." } }]
+source = { kind = "derived", reference = "Проверка безопасности руки при одиночном отказе." }
+
+[[criteria]]
+case = { path = "плечо", mode = "power-wrist" }
+limits = [
+  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, source = { kind = "estimate", reference = "Предел одной капли." } },
+  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },
+  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },
+]
+
+[[criteria]]
+case = { path = "плечо", mode = "power-shoulder" }
+limits = [
+  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, source = { kind = "estimate", reference = "Предел одной капли." } },
+  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },
+  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },
+]
+
+[[criteria]]
+case = { path = "плечо", mode = "encoder-short" }
+limits = [
+  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, source = { kind = "estimate", reference = "Предел одной капли." } },
+  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },
+  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },
+]
+
+[[criteria]]
+case = { path = "плечо", mode = "encoder-open" }
+limits = [
+  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, source = { kind = "estimate", reference = "Предел одной капли." } },
+  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },
+  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },
+]
+
+[[criteria]]
+case = { path = "плечо", mode = "request-delay" }
+limits = [
+  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, source = { kind = "estimate", reference = "Предел одной капли." } },
+  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },
+  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },
+]
+
+[[criteria]]
+case = { path = "плечо", mode = "response-delay" }
+limits = [
+  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, source = { kind = "estimate", reference = "Предел одной капли." } },
+  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },
+  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },
+]
+
+[[criteria]]
+case = { path = "плечо", mode = "request-loss" }
+limits = [
+  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, source = { kind = "estimate", reference = "Предел одной капли." } },
+  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },
+  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },
+]
+
+[[criteria]]
+case = { path = "плечо", mode = "response-loss" }
+limits = [
+  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, source = { kind = "estimate", reference = "Предел одной капли." } },
+  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },
+  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },
+]
+
+[[criteria]]
+case = { path = "плечо", mode = "camera-frame" }
+limits = [
+  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, source = { kind = "estimate", reference = "Предел одной капли." } },
+  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },
+  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },
+]
+
+[[criteria]]
+case = { path = "плечо", mode = "camera-loss" }
+limits = [
+  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, source = { kind = "estimate", reference = "Предел одной капли." } },
+  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },
+  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },
+]
+
+[[criteria]]
+case = { path = "плечо", mode = "restart-dry" }
+limits = [
+  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, source = { kind = "estimate", reference = "Предел одной капли." } },
+  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },
+  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },
+]
+
+[[criteria]]
+case = { path = "плечо", mode = "restart-flow" }
+limits = [
+  { kind = "range", signal = { name = "вода/мимо", unit = "ml" }, min = 0.0, max = 0.05, source = { kind = "estimate", reference = "Предел одной капли." } },
+  { kind = "range", signal = { name = "бутылка z", unit = "m" }, min = -0.002, source = { kind = "estimate", reference = "Дно не проходит сквозь столешницу." } },
+  { kind = "range", signal = { name = "вода/кружка", unit = "ml" }, min = 0.0, max = 205.0, source = { kind = "derived", reference = "Недолив допустим, предел перелива прежний." } },
+]

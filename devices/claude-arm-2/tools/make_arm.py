@@ -427,7 +427,21 @@ def encoder(name, link_name, joint, quantum, note):
         "drop_probability = 0.0", "fault = 0.0", "saturation = 0.0", ""])
 
 
-def device():
+SWITCHED_JOINTS = ("плечо", "запястье")
+
+
+def power_catalog():
+    """Те же параметры приводов с дополнительным двоичным входом питания."""
+    catalog = os.path.abspath(os.path.join(ROOT, "../../catalog/drives"))
+    for _, part, effort, _ in DRIVES:
+        if effort in SWITCHED_JOINTS:
+            with open(os.path.join(catalog, f"{part}.toml"), encoding="utf-8") as f:
+                text = f.read()
+            text = text.replace(f'id = "{part}"', f'id = "{part}-switched"\npower_input = true')
+            yield os.path.join(catalog, f"{part}-switched.toml"), text
+
+
+def device(fault=False):
     out = ['# Рука Claude, эскиз 2: кронштейн на струбцине. Пишет tools/make_arm.py, не править руками.',
            f'# Ось поворота на краю стола, выход поворота {H_YAW * 1000:.0f} мм над столешницей, ось плеча ещё {H_SHOULDER * 1000:.0f} мм выше.',
            f'# Плечо {L1 * 1000:.0f} мм, локоть — центр запястья {L2 * 1000:.0f} мм, центр запястья — центр захвата {TCP * 1000:.1f} мм.',
@@ -450,6 +464,8 @@ def device():
                 out.append(f"limits_m = {fmt([0.0, 0.03])}")
             out += ["damping = 0.0", "friction_loss = 0.0", "armature = 0.0"]
             efforts = [f'{{ name = "{name}", dof = 0 }}']
+            if fault and name in SWITCHED_JOINTS:
+                efforts.append(f'{{ name = "{name}-power", dof = 0 }}')
             if name == "плечо":
                 efforts.append('{ name = "толчок-плеча", dof = 0 }')
             out.append(f"efforts = [{', '.join(efforts)}]")
@@ -467,6 +483,8 @@ def device():
         if l["extra"]:
             out.append(l["extra"])
     for name, part, effort, params in DRIVES:
+        if fault and effort in SWITCHED_JOINTS:
+            part += "-switched"
         out += ["[[drives]]", f'name = "{name}"', f'part = "{part}"', f'effort = "{effort}"', "", "[drives.params]"]
         for key, value in params:
             out.append(key if value is None else f"{key} = {fmt(value)}")
@@ -672,7 +690,7 @@ OVERHEAD = [0.68, 0.04, 0.68]
 PUSH_LAYOUTS = {"shift", "cut"}
 
 
-def world(physics_hz=30000, extra="", layout=""):
+def world(physics_hz=30000, extra="", layout="", fault=False):
     bottle_at, mug_at, mug_yaw = LAYOUTS[layout]
     table_x = 1.10 if layout == "unreachable" else 0.80
     mug_file = "mug-push.toml" if layout in PUSH_LAYOUTS else "mug.toml"
@@ -686,7 +704,8 @@ def world(physics_hz=30000, extra="", layout=""):
         f"pose = {{ position_m = [{table_x / 2}, 0.0, -0.02] }}", "friction = [0.4, 0.005, 0.0001]", "",
         "[[environment.visual]]", f'shape = {{ kind = "box", size_m = [{table_x}, 1.0, 0.04] }}',
         f"pose = {{ position_m = [{table_x / 2}, 0.0, -0.02] }}", f"rgba = {fmt(TABLE)}", "",
-        "[[devices]]", 'name = "рука"', 'file = "device.toml"', "pose = { position_m = [0.0, 0.0, 0.0] }", "",
+        "[[devices]]", 'name = "рука"', 'file = "device-fault.toml"' if fault else 'file = "device.toml"',
+        "pose = { position_m = [0.0, 0.0, 0.0] }", "",
         "[[devices]]", 'name = "бутылка"', 'file = "bottle.toml"', f"pose = {{ position_m = [{bottle_at[0]}, {bottle_at[1]}, 0.0] }}", "",
         "[[devices]]", 'name = "кружка"', f'file = "{mug_file}"',
         f"pose = {{ position_m = [{mug_at[0]}, {mug_at[1]}, 0.0], rpy_deg = [0.0, 0.0, {mug_yaw}] }}", "",
@@ -699,8 +718,10 @@ def main():
     files = [("device.toml", device()), ("bottle.toml", bottle()), ("mug.toml", mug()),
              ("mug-push.toml", mug(push=True))]
     files += [(f"world{'-' + k if k else ''}.toml", world(layout=k)) for k in LAYOUTS]
+    files += [("device-fault.toml", device(fault=True)), ("world-fault.toml", world(fault=True)), *power_catalog()]
     for name, text in files:
-        open(os.path.join(ROOT, name), "w").write(text)
+        with open(os.path.join(ROOT, name), "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
     mass = sum(l["mass"][0] for l in LINKS if l["name"] != "стойка")
     print(f"записано: {', '.join(n for n, _ in files)}; подвижная масса руки {mass:.3f} кг, "
           f"центр запястья — захват {TCP * 1000:.1f} мм, бутылка {998.2e-3 + 0.035:.3f} кг")
