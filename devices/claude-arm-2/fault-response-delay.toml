@@ -1,0 +1,8 @@
+[[fault]]
+id = "response-delay"
+target = "transport:компьютер/response"
+kind = "delay"
+at_ns = 25000000000
+until_ns = 25200000000
+delay_ns = 60000000
+source = "Одиночный отказ в фазе режима налива, по журналу номинала A."
