@@ -42,6 +42,8 @@ pub struct Bottle {
 pub struct Jet {
     pub speed: f64,
     pub rate: f64,
+    /// Центр смоченной части среза вдоль проекции вертикали на срез, м.
+    pub mouth_offset: f64,
 }
 
 fn radius(profile: &[[f64; 2]], z: f64) -> f64 {
@@ -144,7 +146,7 @@ impl Bottle {
         let (sin, cos) = theta.sin_cos();
         let r = self.mouth;
         let dx = 2.0 * r / MOUTH as f64;
-        let (mut rate, mut area) = (0.0, 0.0);
+        let (mut rate, mut area, mut moment) = (0.0, 0.0, 0.0);
         for j in 0..MOUTH {
             let x = -r + (j as f64 + 0.5) * dx;
             let head = surface - (x * sin + self.height * cos);
@@ -152,9 +154,15 @@ impl Bottle {
                 let da = 2.0 * (r * r - x * x).max(0.0).sqrt() * dx;
                 rate += self.discharge * (2.0 * g * head).sqrt() * da;
                 area += da;
+                moment += x * da;
             }
         }
-        Jet { speed: if area > 0.0 { rate / (self.discharge * area) } else { 0.0 }, rate }
+        let (speed, mouth_offset) = if area > 0.0 {
+            (rate / (self.discharge * area), moment / area)
+        } else {
+            (0.0, 0.0)
+        };
+        Jet { speed, rate, mouth_offset }
     }
 }
 

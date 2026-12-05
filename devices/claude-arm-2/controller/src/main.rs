@@ -8,6 +8,7 @@
 
 mod bottle;
 mod geometry;
+mod pose_feedback;
 mod scale;
 mod vision;
 
@@ -23,6 +24,7 @@ use sim_signal::{ChannelId, Command, Observation, PixelFormat, Rng, SignalId};
 
 use bottle::Bottle;
 use geometry::{Geometry, Mat, V3, add, angle_axis, apply, cross, dot, matmul, min_jerk, rot, scale, sub, transpose, unit};
+use pose_feedback::PoseFeedback;
 use scale::{Weighing, Window, Wrench};
 
 const G: f64 = 9.80665;
@@ -217,6 +219,7 @@ struct Kent {
     /// Последний кадр глубины: момент начала экспозиции и пиксели.
     depth: Option<(u64, Arc<[u8]>)>,
     q_meas: [f64; 6],
+    pose_feedback: PoseFeedback,
     dump: Option<String>,
     program: Vec<Skill>,
     inputs: Inputs,
@@ -334,21 +337,51 @@ impl Kent {
         self.geometry.inverse(tcp, &r, &self.q_cmd)
     }
 
-    /// Горло над кружкой: смещение против хода струи и высота, при которой дно бутылки над столом.
-    /// `theta` — текущий наклон (от него высота: дно бутылки над столом), `flow` — наклон, при
-    /// котором струя течёт (от него снос). Горло ставится под снос заранее, до начала течения.
+    /// Высота горла с запасом над столом для дна бутылки и над краем кружки для струи.
+    fn mouth_height(&self, theta: f64, mug: Mug) -> f64 {
+        let lowest = self.spec.height * theta.cos() + self.spec.radius * theta.sin() + 0.015;
+        lowest.max(mug.rim_z + 0.03)
+    }
+
+    /// Горло над кружкой при установившейся струе. Высота от текущего наклона
+    /// `theta`, снос от рабочего наклона `flow`.
     fn aim(&self, carry: &Mat, theta: f64, flow: f64, volume: f64) -> V3 {
         let mug = self.mug.expect("кружка найдена до налива");
         let toward = self.toward(carry);
         let (_, axis) = self.tool_at(carry, flow);
-        let lowest = self.spec.height * theta.cos() + self.spec.radius * theta.sin() + 0.015;
-        let z = lowest.max(mug.rim_z + 0.03);
+        let z = self.mouth_height(theta, mug);
         let jet = self.bottle.jet(flow, volume, G);
         let drift = bottle::landing(scale(axis, jet.speed), z - mug.rim_z, G);
         let along = dot(drift, toward);
         let shift = along.clamp(0.0, mug.radius - 0.012);
         let c = [mug.center[0], mug.center[1], z];
         sub(c, scale(toward, shift))
+    }
+
+    /// Пуск: наводим горло по середине диапазона точек падения, от первой
+    /// оторвавшейся струи до струи с запасом напора на движение бутылки.
+    fn launch_aim(&self, carry: &Mat, theta: f64, volume: f64, head: f64) -> V3 {
+        let mug = self.mug.expect("кружка найдена до налива");
+        let z = self.mouth_height(theta, mug);
+        let toward = self.toward(carry);
+        // Оценка порога отрыва 0,15 м/с. Средняя скорость по сегменту среза
+        // при слабом потоке составляет около 0,6 скорости у нижней кромки.
+        let detach_speed: f64 = 0.15;
+        let detach_head = (detach_speed / 0.6).powi(2) / (2.0 * G);
+        // Ускорение порядка 0,1 g поперёк полости радиуса 40 мм меняет
+        // высоту поверхности у кромки на величину порядка 4 мм.
+        let far_head = head + 0.1 * self.spec.radius;
+        let land = |head| {
+            let tilt = self.bottle.theta_for_head(volume, head);
+            let (_, axis) = self.tool_at(carry, tilt);
+            let jet = self.bottle.jet(tilt, volume, G);
+            let (_, across) = self.tool_at(carry, tilt - std::f64::consts::FRAC_PI_2);
+            let origin = scale(across, jet.mouth_offset);
+            let drift = bottle::landing(scale(axis, jet.speed), z + origin[2] - mug.rim_z, G);
+            dot(add(origin, drift), toward)
+        };
+        let shift = 0.5 * (land(detach_head.min(far_head)) + land(far_head));
+        sub([mug.center[0], mug.center[1], z], scale(toward, shift))
     }
 
     fn record_static(&mut self, wrench: Option<Wrench>, mass: Option<f64>, second_half: bool) {
@@ -398,12 +431,13 @@ impl Kent {
         match stage {
             Stage::Approach => {
                 if state.path.is_none() {
-                    // Наклон до начала течения минус 10°: вода ещё не идёт. Горло сразу над точкой,
-                    // откуда рассчитанная струя рабочего напора упадёт в центр кружки.
+                    // Наклон до начала течения минус 10°: вода ещё не идёт.
+                    // Горло заранее ставим по диапазону сноса при запуске.
                     let onset = self.bottle.theta_for_head(upper, 0.0);
                     let theta = (onset - 10f64.to_radians()).max(0.0);
-                    let flow = self.bottle.theta_for_head(upper, state.head);
-                    let mouth = self.aim(&carry, theta, flow, upper);
+                    let head = state.head;
+                    let flow = self.bottle.theta_for_head(upper, head);
+                    let mouth = self.launch_aim(&carry, theta, upper, head);
                     let q1 = self.pour_pose(&carry, mouth, theta)?;
                     let state = self.pour.as_mut().expect("задано");
                     state.theta = theta;
@@ -447,7 +481,11 @@ impl Kent {
                 let anticipation = state.lead + flow * (FILTER_S + 0.15);
                 let cut = poured >= target_g - anticipation || t - state.began >= state.max_s;
                 let cut_angle = cut.then(|| self.bottle.theta_for_head(upper, -0.008));
-                let goal = self.aim(&carry, theta, target, upper);
+                let goal = if stage == Stage::Tilt {
+                    self.launch_aim(&carry, theta, upper, head)
+                } else {
+                    self.aim(&carry, theta, target, upper)
+                };
                 // Горло к точке наводки — сглаженно (постоянная 0.5 с), без ступенек скорости.
                 let step = 0.03 * dt;
                 let mouth = std::array::from_fn(|i| mouth0[i] + ((goal[i] - mouth0[i]) * dt / 0.5).clamp(-step, step));
@@ -774,7 +812,14 @@ impl Controller for Kent {
         }
         // Упреждение просадки: груз — то, что показали весы в руке.
         let payload = self.filtered.unwrap_or(0.0).max(0.0);
-        let command = self.arm.compensate(&self.q_cmd, payload, &self.geometry);
+        let stage = self.pour.as_ref().map(|p| p.stage);
+        let track = matches!(stage, Some(Stage::Approach | Stage::Tilt | Stage::Flow));
+        let hold = matches!(stage, Some(Stage::Cut | Stage::Settle));
+        let offset = self.pose_feedback.update(self.q_cmd, q, track, hold);
+        let mut command = self.arm.compensate(&self.q_cmd, payload, &self.geometry);
+        for (angle, correction) in command.iter_mut().zip(offset) {
+            *angle += correction;
+        }
         let mut targets: Vec<_> = self.outputs.joints.iter().zip(command).map(|(c, v)| (*c, v)).collect();
         // Удержание губы в 2 мм от упора: ПД по энкодеру. Приведённая масса губы с ротором около
         // 8.8 кг, 42 Н на ампер: полоса 15 рад/с, затухание 0.7.
@@ -874,6 +919,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         look: None,
         depth: None,
         q_meas: [0.0; 6],
+        pose_feedback: PoseFeedback::default(),
         dump: config.dump,
         program: config.program,
         inputs: Inputs {
