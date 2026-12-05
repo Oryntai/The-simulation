@@ -47,23 +47,31 @@ def program():
     high = [pre[0], pre[1], 0.30]
     # После взгляда — через «дом» (0.30, 0, 0.35): напрямую по суставам из позы «камерой вниз» угол губы
     # проходит сквозь горло бутылки (локоть 37° → 136°, запястье 113° → −66°).
-    look = {"look": LOOK}
+    look = {"look": {**LOOK, "tare_sample": True}}
     home = {"move": {"p": [0.30, 0.0, 0.35], **CARRY, "t": 2.5, "joint": True}}
-    if GRIP_TEST:
-        return [{"open": {"current": -0.4, "t": 0.3}}, look, home, move(high, 3.0, True), move(pre, 1.5),
-                {"tare": {"t": 0.5}}, move(grasp, 1.5), {"grip": {"current": 0.8, "t": 1.0}}, move(lifted, 1.5),
-                {"weigh": {"t": 0.6}}, {"wait": {"t": 6.0}}]
-    return [
+    # Три направления тяжести в осях ATI: камера вниз, крен кисти на 70° в «доме»
+    # и вертикальная бутылка перед хватом. Разнесённые направления дают две независимые
+    # разности тяжести для ЦМ и оставляют стол свободным во время крена.
+    roll = math.radians(70)
+    rolled = {"move": {**home["move"], "closing": [0.0, math.cos(roll), math.sin(roll)], "t": 0.9}}
+    pickup = [
         {"open": {"current": -0.4, "t": 0.3}},
         look,
         home,
+        rolled,
+        {"tare_sample": {"t": 0.65}},
         move(high, 3.0, True),
         move(pre, 1.5),
         {"tare": {"t": 0.5}},
         move(grasp, 1.5),
         {"grip": {"current": 0.8, "t": 1.0}},
         move(lifted, 1.5),
-        {"weigh": {"t": 0.6}},
+        {"weigh": {"t": 0.75 if GRIP_TEST else 1.10}},
+    ]
+    if GRIP_TEST:
+        return pickup + [{"wait": {"t": 6.0}}]
+    return [
+        *pickup,
         {"pour": {"grams": GRAMS, "head_mm": 10.0, "lead_g": 0.5, "max_s": 25.0}},
         move(above, 3.0, True),
         move(place, 1.5),

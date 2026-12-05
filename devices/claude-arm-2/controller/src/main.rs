@@ -8,6 +8,7 @@
 
 mod bottle;
 mod geometry;
+mod scale;
 mod vision;
 
 use std::error::Error;
@@ -22,10 +23,15 @@ use sim_signal::{ChannelId, Command, Observation, PixelFormat, Rng, SignalId};
 
 use bottle::Bottle;
 use geometry::{Geometry, Mat, V3, add, angle_axis, apply, cross, dot, matmul, min_jerk, rot, scale, sub, transpose, unit};
+use scale::{Weighing, Window, Wrench};
 
 const G: f64 = 9.80665;
 /// Постоянная фильтра весов, с: дрожь руки даёт ±4 г на 0.1 с.
 const FILTER_S: f64 = 0.25;
+const DT: f64 = 1.0 / 250.0;
+const MAX_FLOW: f64 = 60e-6;
+const WEIGH_SETTLE: f64 = 0.35;
+const VERIFY_S: f64 = 1.10;
 
 #[derive(Deserialize)]
 struct Config {
@@ -86,13 +92,23 @@ enum Skill {
     Move { p: V3, approach: V3, closing: V3, t: f64, #[serde(default)] joint: bool, #[serde(default)] of: Option<String> },
     /// Посмотреть на стол: центр захвата в `p` с осями `approach`/`closing`, после остановки
     /// накопить `frames` свежих кадров глубины и найти бутылку и кружку.
-    Look { p: V3, approach: V3, closing: V3, t: f64, frames: usize },
-    /// Запомнить показание весов без груза в текущей позе.
+    Look { p: V3, approach: V3, closing: V3, t: f64, frames: usize, #[serde(default)] tare_sample: bool },
+    /// Снять статический отсчёт пустого схвата для многопозной тары.
+    TareSample { t: f64 },
+    /// Последний отсчёт и расчёт тары; для старых программ допустима одна поза.
     Tare { t: f64 },
     /// Взвесить груз в руке: среднее за `t` секунд.
     Weigh { t: f64 },
     /// Налить `grams` граммов в кружку. Наклон к кружке вокруг оси подхода.
-    Pour { grams: f64, head_mm: f64, lead_g: f64, max_s: f64 },
+    Pour {
+        grams: f64,
+        head_mm: f64,
+        lead_g: f64,
+        max_s: f64,
+        // Старые программы могут содержать срок долива. Он больше не влияет на налив.
+        #[serde(default, rename = "finish_by_s")]
+        _legacy_finish_by: Option<f64>,
+    },
     Wait { t: f64 },
 }
 
@@ -110,6 +126,7 @@ enum Stage {
     Cut,
     Settle,
     Upright,
+    Verify,
 }
 
 struct PourState {
@@ -126,8 +143,13 @@ struct PourState {
     began: f64,
     /// Скорость наклона, рад/с: наклон ведётся с ограничением ускорения, без рывков.
     omega: f64,
-    /// Оценка объёма: только убывает и не быстрее предела расхода.
+    /// Оценка объёма: меняется не быстрее предела расхода.
     volume: f64,
+    volume_margin: f64,
+    launch_upper: f64,
+    /// Для запуска и отсечки цель фиксируется на весь переход.
+    transition_angle: f64,
+    measured_tilt: Option<(f64, f64)>,
     lifted: bool,
     /// Центр захвата на начало отсечки: отсечка — поворот кистью вокруг него.
     cut_from: Option<V3>,
@@ -136,11 +158,29 @@ struct PourState {
 /// Наклон к цели с ограничением скорости `rate` и ускорения `accel`: торможение заранее.
 fn approach_angle(theta: f64, omega: f64, target: f64, rate: f64, accel: f64, dt: f64) -> (f64, f64) {
     let error = target - theta;
-    // Скорость, с которой ещё можно остановиться на цели.
-    let stop = (2.0 * accel * error.abs()).sqrt().min(rate).copysign(error);
+    // Запас на текущий такт и тормозной путь после него.
+    let tick = accel * dt;
+    let stop = ((tick * tick + 2.0 * accel * error.abs()).sqrt() - tick).min(rate);
+    let stop = (if error.abs() <= tick * dt { error.abs() / dt } else { stop }).copysign(error);
     let omega = omega + (stop - omega).clamp(-accel * dt, accel * dt);
-    let next = theta + omega * dt;
-    if (target - next) * error <= 0.0 { (target, 0.0) } else { (next, omega) }
+    (theta + omega * dt, omega)
+}
+
+fn tilt_ready((theta, omega): (f64, f64), (actual, actual_speed): (f64, f64), target: f64) -> bool {
+    (theta - target).abs() <= 0.15f64.to_radians() && omega.abs() <= 0.05
+        && (actual - target).abs() < 0.75f64.to_radians() && actual_speed.abs() <= 0.08
+}
+
+fn flow_angle(stage: Stage, theta: f64, omega: f64, target: f64, cap: f64) -> (f64, f64) {
+    let (rate, accel) = if stage == Stage::Tilt {
+        (3.0, 30.0)
+    } else {
+        // Если в следующий такт ещё переносится скорость запуска, сохраняем торможение.
+        (0.1, if omega.abs() > 0.1 { 30.0 } else { 0.3 })
+    };
+    let (next, speed) = approach_angle(theta, omega, target.min(cap), rate, accel, DT);
+    // При резком пересмотре объёма граница имеет приоритет над плавностью команды.
+    if next > cap { (cap, 0.0) } else { (next, speed) }
 }
 
 struct Inputs {
@@ -190,10 +230,10 @@ struct Kent {
     /// Поза захвата для наклона и направление к кружке, запомненные в начале налива.
     carry: Option<Mat>,
     toward_mug: V3,
-    /// Весы: накопление среднего, ноль без груза (мировая z) и знак.
-    sum: (f64, usize),
-    tare: Option<f64>,
-    mass: Option<f64>,
+    window: Window,
+    tare_samples: Vec<scale::Sample>,
+    tare: Option<scale::Tare>,
+    mass: Option<Weighing>,
     filtered: Option<f64>,
     pour: Option<PourState>,
     poured: f64,
@@ -208,13 +248,14 @@ impl Kent {
     /// Сила датчика в мировых осях по углам энкодеров.
     fn world_force(&self, q: &[f64; 6], f: V3) -> V3 {
         let (_, r) = self.geometry.forward(q);
-        apply(&r, f)
+        let force = self.tare.as_ref().map_or(f, |tare| sub(f, tare.zero));
+        apply(&r, force)
     }
 
     /// Масса в руке по мировой z силы: груз тянет в ту же сторону, что и вес схвата при тарировке.
     fn mass_of(&self, fz: f64) -> Option<f64> {
-        let tare = self.tare?;
-        Some((fz - tare) * tare.signum() / G)
+        let weight = self.tare.as_ref()?.weight;
+        Some((fz - weight) * weight.signum() / G)
     }
 
     /// Журнал этапов в stderr: что контроллер делает и думает. Платформа очищает окружение
@@ -225,8 +266,12 @@ impl Kent {
 
     fn next_skill(&mut self, t: f64) {
         let what = match self.program.get(self.index) {
-            Some(Skill::Weigh { .. }) => format!("взвешено {:.1} г", self.mass.unwrap_or(f64::NAN) * 1000.0),
-            Some(Skill::Tare { .. }) => format!("тара {:.3} Н", self.tare.unwrap_or(f64::NAN)),
+            Some(Skill::Weigh { .. }) => format!("взвешено {:.1} г", self.mass.map_or(f64::NAN, |m| m.kg) * 1000.0),
+            Some(Skill::Tare { .. }) => {
+                let tare = self.tare.as_ref().expect("тара рассчитана");
+                format!("тара {:.3} Н, ноль ATI {:.4?} Н, ЦМ {:.1?} мм от ATI",
+                    tare.weight, tare.zero, scale(tare.com, 1000.0))
+            }
             Some(Skill::Pour { .. }) => format!("налито по весам {:.1} г", self.poured * 1000.0),
             Some(skill) => format!("готово {skill:?}").chars().take(90).collect(),
             None => String::new(),
@@ -235,7 +280,7 @@ impl Kent {
         self.index += 1;
         self.since = t;
         self.path = None;
-        self.sum = (0.0, 0);
+        self.window = Window::default();
     }
 
     /// Точка и оси навыка в мире: как есть или в системе налива от найденной бутылки.
@@ -306,7 +351,14 @@ impl Kent {
         sub(c, scale(toward, shift))
     }
 
-    fn pour_step(&mut self, t: f64, mass: Option<f64>) -> Result<bool, String> {
+    fn record_static(&mut self, wrench: Option<Wrench>, mass: Option<f64>, second_half: bool) {
+        if let Some(wrench) = wrench {
+            let (_, r) = self.geometry.forward(&self.q_meas);
+            self.window.add(self.q_meas, r[2], wrench, mass, second_half);
+        }
+    }
+
+    fn pour_step(&mut self, t: f64, wrench: Option<Wrench>, raw_mass: Option<f64>) -> Result<bool, String> {
         let Some(mug) = self.mug else { return Err("налив без кружки: сначала навык look".into()) };
         if self.carry.is_none() {
             let (p, r) = self.geometry.forward(&self.q_cmd);
@@ -316,21 +368,24 @@ impl Kent {
             self.carry = Some(r);
         }
         let carry = self.carry.expect("задано");
-        let Some(mass) = mass else { return Err("налив без взвешивания".into()) };
+        let Some(mass) = self.filtered else { return Err("налив без взвешивания".into()) };
         let state = self.pour.as_mut().expect("состояние налива задано");
         let measured = ((mass - self.spec.empty_kg) / self.spec.density).max(0.0);
-        // Объём меняется не быстрее 60 мл/с: рывки руки на весах срезаются. Во время переезда к
-        // кружке вода не течёт, а весы видят ускорения руки — оценка держит взвешенное значение.
-        let dt = 1.0 / 250.0;
+        // На сухих участках и при выпрямлении весы видят ускорение, а объём держим прежним.
+        let dt = DT;
         state.volume = if state.volume.is_nan() {
             ((state.start_mass - self.spec.empty_kg) / self.spec.density).max(0.0)
-        } else if state.stage == Stage::Approach {
-            state.volume
+        } else if matches!(state.stage, Stage::Tilt | Stage::Flow | Stage::Cut | Stage::Settle) {
+            measured.clamp((state.volume - MAX_FLOW * dt).max(0.0), state.volume + MAX_FLOW * dt)
         } else {
-            measured.clamp(state.volume - 60e-6 * dt, state.volume + 60e-6 * dt)
+            state.volume
         };
         let volume = state.volume;
-        state.target = state.target.max(0.0);
+        let upper = match state.stage {
+            Stage::Approach => volume + state.volume_margin,
+            Stage::Tilt => state.launch_upper,
+            _ => (volume + state.volume_margin).min(state.launch_upper),
+        };
         let poured = (state.start_mass - self.spec.empty_kg) - volume * self.spec.density;
         self.poured = poured;
         let stage = state.stage;
@@ -343,16 +398,18 @@ impl Kent {
         match stage {
             Stage::Approach => {
                 if state.path.is_none() {
-                    // Наклон до начала течения минус 8°: вода ещё не идёт. Горло сразу над точкой,
+                    // Наклон до начала течения минус 10°: вода ещё не идёт. Горло сразу над точкой,
                     // откуда рассчитанная струя рабочего напора упадёт в центр кружки.
-                    let onset = self.bottle.theta_for_head(volume, 0.0);
+                    let onset = self.bottle.theta_for_head(upper, 0.0);
                     let theta = (onset - 10f64.to_radians()).max(0.0);
-                    let flow = self.bottle.theta_for_head(volume, state.head);
-                    let mouth = self.aim(&carry, theta, flow, volume);
+                    let flow = self.bottle.theta_for_head(upper, state.head);
+                    let mouth = self.aim(&carry, theta, flow, upper);
                     let q1 = self.pour_pose(&carry, mouth, theta)?;
                     let state = self.pour.as_mut().expect("задано");
                     state.theta = theta;
                     state.mouth = mouth;
+                    state.transition_angle = flow;
+                    state.launch_upper = upper;
                     state.path = Some(Path::Joint { q0: self.q_cmd, q1, t0: t, dur: 3.0 });
                 }
                 let path = self.pour.as_mut().expect("задано").path.take().expect("путь задан");
@@ -367,44 +424,55 @@ impl Kent {
                 }
             }
             Stage::Tilt | Stage::Flow => {
-                let (theta0, omega0, mouth0, head, target_g, lead, max_s, began) =
-                    (state.theta, state.omega, state.mouth, state.head, state.target, state.lead, state.max_s, state.began);
+                let (theta0, mouth0, target_g) = (state.theta, state.mouth, state.target);
                 // Последние 20 г — напором 0.8 от рабочего: расход меньше, упреждение отсечки
-                // и ошибка весов в граммах тоже. Запас до полосы медленной струи — около 2.5°.
-                let head = if stage == Stage::Flow && poured > target_g - 0.020 { head * 0.8 } else { head };
-                let target = self.bottle.theta_for_head(volume, head);
-                // Быстро через начало течения, дальше плавно за убылью воды. Ускорение ограничено.
-                // Полосу медленной струи (напор 0…3 мм, около 1.5°) проходим за ~10 мс: она бежит по горлу.
-                // Пока вода течёт — только плавно: разгон бутылки вокруг горла наклоняет эффективную
-                // тяжесть в воде (плеск), 1 м/с² у дна — это 6° и ±10 мм напора.
-                let (rate, accel) = if stage == Stage::Tilt { (3.0, 30.0) } else { (0.1, 0.3) };
-                let (theta, omega) = approach_angle(theta0, omega0, target, rate, accel, dt);
-                let goal = self.aim(&carry, theta, target, volume);
+                // и ошибка весов в граммах тоже.
+                let head = if stage == Stage::Flow && poured > target_g - 0.020 { state.head * 0.8 } else { state.head };
+                let cap = self.bottle.theta_for_head(upper, state.head);
+                let target = if stage == Stage::Tilt {
+                    state.transition_angle.min(cap)
+                } else {
+                    self.bottle.theta_for_head(upper, head)
+                };
+                let (theta, omega) = flow_angle(stage, theta0, state.omega, target, cap);
+                let (_, measured_r) = self.geometry.forward(&self.q_meas);
+                let up = |r: &Mat| [r[0][1], r[1][1], r[2][1]];
+                let actual_angle = dot(up(&carry), up(&measured_r)).clamp(-1.0, 1.0).acos();
+                // Скорость по энкодерам сглаживаем, чтобы квант угла не гнал фазу.
+                let actual_speed = state.measured_tilt.map_or(0.0, |(previous, speed)| {
+                    speed + ((actual_angle - previous) - speed * DT) / 0.044
+                });
+                // Упреждение: отставание фильтра и вода, что вытечет за время отсечки.
+                let flow = self.bottle.jet(theta, volume, G).rate.min(MAX_FLOW) * self.spec.density;
+                let anticipation = state.lead + flow * (FILTER_S + 0.15);
+                let cut = poured >= target_g - anticipation || t - state.began >= state.max_s;
+                let cut_angle = cut.then(|| self.bottle.theta_for_head(upper, -0.008));
+                let goal = self.aim(&carry, theta, target, upper);
                 // Горло к точке наводки — сглаженно (постоянная 0.5 с), без ступенек скорости.
                 let step = 0.03 * dt;
                 let mouth = std::array::from_fn(|i| mouth0[i] + ((goal[i] - mouth0[i]) * dt / 0.5).clamp(-step, step));
-                let reached = (target - theta).abs() < 0.5f64.to_radians();
                 self.q_cmd = self.pour_pose(&carry, mouth, theta)?;
                 let state = self.pour.as_mut().expect("задано");
                 state.theta = theta;
                 state.omega = omega;
                 state.mouth = mouth;
-                if stage == Stage::Tilt && reached {
+                state.measured_tilt = Some((actual_angle, actual_speed));
+                if stage == Stage::Tilt && tilt_ready((theta, omega), (actual_angle, actual_speed), target) {
                     state.stage = Stage::Flow;
                     state.since = t;
                 }
-                // Упреждение: отставание фильтра и вода, что вытечет за время отсечки.
-                let flow = self.bottle.jet(theta, volume, G).rate * self.spec.density;
-                let anticipation = lead + flow * (FILTER_S + 0.15);
-                if poured >= target_g - anticipation || t - began > max_s {
+                if let Some(angle) = cut_angle {
                     state.stage = Stage::Cut;
                     state.since = t;
+                    state.transition_angle = angle.min(theta);
+                    self.note(t, &format!("начало отсечки: команда {:.2}°, по энкодерам {:.2}°, цель {:.2}°, налито {:.1} г",
+                        theta.to_degrees(), actual_angle.to_degrees(), angle.min(theta).to_degrees(), poured * 1e3));
                 }
             }
             Stage::Cut => {
                 // Ось наклона совпадает с осью вращения кисти: отсечка — быстрый поворот кистью вокруг
                 // центра захвата (AK60-6 до ~10 рад/с), полоса медленной струи проходится за миллисекунды.
-                let target = self.bottle.theta_for_head(volume, -0.008);
+                let target = state.transition_angle;
                 let (theta, omega) = approach_angle(state.theta, state.omega, target, 8.0, 150.0, dt);
                 let tcp = match state.cut_from {
                     Some(tcp) => tcp,
@@ -419,9 +487,10 @@ impl Kent {
                 let state = self.pour.as_mut().expect("задано");
                 state.theta = theta;
                 state.omega = omega;
-                if (theta - target).abs() < 1e-9 {
+                if (theta - target).abs() < 1e-4 && omega.abs() < 0.05 {
                     state.stage = Stage::Settle;
                     state.since = t;
+                    self.note(t, "конец команды отсечки, начало выдержки");
                 }
             }
             Stage::Settle => {
@@ -456,15 +525,36 @@ impl Kent {
                     state.lifted = true;
                 } else {
                     state.theta = 0.0;
+                    state.stage = Stage::Verify;
+                    state.since = t;
+                    self.window = Window::default();
+                }
+            }
+            Stage::Verify => {
+                let elapsed = t - state.since;
+                if elapsed >= VERIFY_S {
+                    let initial = self.mass.expect("груз взвешен");
+                    if let Some(final_mass) = self.window.weighing()
+                        && initial.comparable(final_mass)
+                    {
+                        self.poured = initial.kg - final_mass.kg;
+                        self.note(t, &format!("проверка дозы: {:.1} г, запас весов ±{:.1} г",
+                            self.poured * 1e3, (initial.uncertainty + final_mass.uncertainty) * 1e3));
+                    } else {
+                        self.note(t, "проверка дозы: нет сопоставимого статического взвешивания");
+                    }
                     self.carry = None;
                     return Ok(true);
+                }
+                if elapsed >= WEIGH_SETTLE {
+                    self.record_static(wrench, raw_mass, elapsed >= (WEIGH_SETTLE + VERIFY_S) * 0.5);
                 }
             }
         }
         Ok(false)
     }
 
-    fn run_skill(&mut self, t: f64, fz: f64) -> Result<(), String> {
+    fn run_skill(&mut self, t: f64, wrench: Option<Wrench>, raw_mass: Option<f64>) -> Result<(), String> {
         let Some(skill) = self.program.get(self.index).cloned() else { return Ok(()) };
         let elapsed = t - self.since;
         match skill {
@@ -509,24 +599,36 @@ impl Kent {
                     self.next_skill(t);
                 }
             }
-            Skill::Tare { t: dur } | Skill::Weigh { t: dur } => {
-                // Первые 0.1 с — успокоение после движения.
-                if elapsed > 0.1 {
-                    self.sum.0 += fz;
-                    self.sum.1 += 1;
+            Skill::TareSample { t: dur } | Skill::Tare { t: dur } => {
+                if elapsed >= dur * 0.5 {
+                    self.record_static(wrench, None, false);
                 }
-                if elapsed >= dur && self.sum.1 > 0 {
-                    let mean = self.sum.0 / self.sum.1 as f64;
-                    if matches!(skill, Skill::Tare { .. }) {
-                        self.tare = Some(mean);
+                if elapsed >= dur {
+                    let sample = self.window.sample().ok_or("неподвижная тара ATI не набрана")?;
+                    if matches!(skill, Skill::TareSample { .. }) {
+                        self.tare_samples.push(sample);
+                    } else if self.tare_samples.is_empty() {
+                        self.tare = Some(scale::Tare { zero: [0.0; 3], weight: dot(sample.up, sample.force), com: [0.0; 3] });
                     } else {
-                        self.mass = self.mass_of(mean);
-                        self.filtered = self.mass;
+                        self.tare_samples.push(sample);
+                        self.tare = Some(scale::Tare::fit(&self.tare_samples).ok_or("несогласованные позы тары ATI")?);
+                        self.tare_samples.clear();
                     }
                     self.next_skill(t);
                 }
             }
-            Skill::Pour { grams, head_mm, lead_g, max_s } => {
+            Skill::Weigh { t: dur } => {
+                if elapsed >= WEIGH_SETTLE {
+                    self.record_static(wrench, raw_mass, elapsed >= (WEIGH_SETTLE + dur) * 0.5);
+                }
+                if elapsed >= dur {
+                    let mass = self.window.weighing().ok_or("неподвижное взвешивание не набрано")?;
+                    self.mass = Some(mass);
+                    self.filtered = Some(mass.kg);
+                    self.next_skill(t);
+                }
+            }
+            Skill::Pour { grams, head_mm, lead_g, max_s, .. } => {
                 if self.pour.is_none() {
                     let start = self.mass.ok_or("налив без взвешивания")?;
                     self.pour = Some(PourState {
@@ -535,24 +637,29 @@ impl Kent {
                         theta: 0.0,
                         mouth: [0.0; 3],
                         path: None,
-                        start_mass: start,
-                        target: grams / 1000.0,
+                        start_mass: start.kg,
+                        target: grams.max(0.0) / 1000.0,
                         lead: lead_g / 1000.0,
                         head: head_mm / 1000.0,
                         max_s,
                         began: t,
                         omega: 0.0,
                         volume: f64::NAN,
+                        // Один шаг ATI в добавление к неопределённости начального взвешивания.
+                        volume_margin: (start.uncertainty + 0.02 / G) / self.spec.density,
+                        launch_upper: 0.0,
+                        transition_angle: 0.0,
+                        measured_tilt: None,
                         lifted: false,
                         cut_from: None,
                     });
                 }
-                if self.pour_step(t, self.filtered)? {
+                if self.pour_step(t, wrench, raw_mass)? {
                     self.pour = None;
                     self.next_skill(t);
                 }
             }
-            Skill::Look { p, approach, closing, t: dur, frames } => match self.look.take() {
+            Skill::Look { p, approach, closing, t: dur, frames, tare_sample } => match self.look.take() {
                 None => {
                     let q1 = self.geometry.inverse(p, &geometry::frame(approach, closing), &self.q_cmd)?;
                     self.look = Some(Look::Moving(Path::Joint { q0: self.q_cmd, q1, t0: t, dur }));
@@ -567,19 +674,28 @@ impl Kent {
                 Some(Look::Gathering { since, mut stack }) => {
                     // Только кадры, экспозиция которых началась через 0.4 с после остановки.
                     let settle = ((since + 0.4) * 1e9) as u64;
-                    if let Some((captured, data)) = &self.depth
+                    if tare_sample && t >= since + 0.4 {
+                        self.record_static(wrench, None, false);
+                    }
+                    if stack.frames < frames
+                        && let Some((captured, data)) = &self.depth
                         && *captured >= settle
                         && *captured > stack.last_captured
                     {
                         stack.add(data, *captured)?;
                     }
-                    if stack.frames < frames {
+                    let tare = self.window.sample().filter(|_| tare_sample);
+                    if stack.frames < frames || (tare_sample && tare.is_none()) {
                         if t - since > 3.0 {
+                            if stack.frames >= frames {
+                                return Err("неподвижная тара ATI в позе камеры не набрана".into());
+                            }
                             return Err(format!("за 3 с пришло {} свежих кадров глубины из {frames}", stack.frames));
                         }
                         self.look = Some(Look::Gathering { since, stack });
                         return Ok(());
                     }
+                    self.tare_samples.extend(tare);
                     if let Some(path) = &self.dump {
                         let _ = std::fs::write(path, stack.pgm(&self.camera));
                     }
@@ -619,7 +735,9 @@ impl Controller for Kent {
                 None => return Ok(Command { targets: vec![] }),
             }
         }
-        let force: Option<Vec<f64>> = self.inputs.force.iter().map(|id| read(*id)).collect();
+        let axes = |[x, y, z]: [SignalId; 3]| Some([read(x)?, read(y)?, read(z)?]);
+        let force = axes(self.inputs.force);
+        let wrench = force.zip(axes(self.inputs.torque)).map(|(force, torque)| Wrench { force, torque });
         let jaw = read(self.inputs.jaw).unwrap_or(0.0);
         if !self.started {
             self.started = true;
@@ -634,12 +752,12 @@ impl Controller for Kent {
         {
             self.depth = Some((frame.captured.0, Arc::clone(&frame.data)));
         }
-        let fz = force.map_or(0.0, |f| self.world_force(&q, [f[0], f[1], f[2]])[2]);
-        // Весы: фильтр 0.1 с поверх мгновенной массы, когда груз взвешен.
+        let raw_mass = force.and_then(|f| self.mass_of(self.world_force(&q, f)[2]));
+        // Фильтр весов в движении; статические окна используют исходные отсчёты.
         if self.mass.is_some()
-            && let Some(m) = self.mass_of(fz)
+            && let Some(m) = raw_mass
         {
-            let alpha = (1.0 / 250.0) / (FILTER_S + 1.0 / 250.0);
+            let alpha = DT / (FILTER_S + DT);
             self.filtered = Some(self.filtered.map_or(m, |f| f + alpha * (m - f)));
         }
         // Скорость губы по энкодеру, сглаживание 10 мс.
@@ -651,10 +769,9 @@ impl Controller for Kent {
             self.jaw_speed += alpha * (raw - self.jaw_speed);
         }
         self.jaw_prev = Some((jaw, t));
-        if let Err(e) = self.run_skill(t, fz) {
+        if let Err(e) = self.run_skill(t, wrench, raw_mass) {
             return Err(ControlError::Execution(format!("навык {}: {e}", self.index)));
         }
-        let _ = self.inputs.torque;
         // Упреждение просадки: груз — то, что показали весы в руке.
         let payload = self.filtered.unwrap_or(0.0).max(0.0);
         let command = self.arm.compensate(&self.q_cmd, payload, &self.geometry);
@@ -783,7 +900,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         path: None,
         carry: None,
         toward_mug: [0.0; 3],
-        sum: (0.0, 0),
+        window: Window::default(),
+        tare_samples: Vec::new(),
         tare: None,
         mass: None,
         filtered: None,
@@ -804,5 +922,48 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pour_accepts_programs_with_or_without_legacy_deadline() {
+        for program in [
+            r#"{"pour":{"grams":200,"head_mm":10,"lead_g":0.5,"max_s":25}}"#,
+            r#"{"pour":{"grams":200,"head_mm":10,"lead_g":0.5,"max_s":25,"finish_by_s":45.5}}"#,
+        ] {
+            let skill = serde_json::from_str::<Skill>(program).unwrap();
+            assert!(matches!(skill, Skill::Pour { grams: 200.0, max_s: 25.0, .. }));
+        }
+    }
+
+    #[test]
+    fn tilt_brakes_before_flow_and_flow_does_not_chase_jumping_goal() {
+        let launch = 73f64.to_radians();
+        assert!(!tilt_ready((launch, 2.0), (launch, 0.0), launch));
+        assert!(!tilt_ready((launch, 0.0), (launch, 0.2), launch));
+        assert!(!tilt_ready((launch - 0.01, 0.0), (launch - 0.01, 0.0), launch));
+        let (mut theta, mut omega) = (53f64.to_radians(), 0.0);
+        for _ in 0..250 {
+            (theta, omega) = flow_angle(Stage::Tilt, theta, omega, launch, launch);
+            assert!(theta <= launch);
+            if tilt_ready((theta, omega), (theta, omega), launch) {
+                break;
+            }
+        }
+        assert!(tilt_ready((theta, omega), (theta, omega), launch));
+        let next_goal = 117f64.to_radians();
+        let cap = 75f64.to_radians();
+        let (mut angle, mut speed) = (theta, omega);
+        for _ in 0..250 {
+            (angle, speed) = flow_angle(Stage::Flow, angle, speed, next_goal, cap);
+            assert!(angle <= cap && speed.abs() <= 0.1);
+        }
+        assert!((angle - cap).abs() < 0.002);
+        let (_, braking) = flow_angle(Stage::Flow, launch, 1.0, next_goal, cap);
+        assert!((braking - (1.0 - 30.0 * DT)).abs() < 1e-9);
     }
 }
