@@ -165,6 +165,77 @@ rules = "rules.toml"
 }
 
 #[test]
+fn обычная_кампания_учитывает_профиль_и_файл_платы() {
+    let block = Block::new("common");
+    for kind in ["drives", "sensors", "boards"] {
+        fs::create_dir(block.dir.join("catalog").join(kind)).unwrap();
+    }
+    block.write(
+        "plan.toml",
+        r#"
+version = 1
+world = "world.toml"
+catalog = "catalog"
+seed = 1
+[stations.block]
+experiment = { kind = "scenario" }
+[stations.block.modes.rest]
+horizon_ns = 1000000
+source = { kind = "measured", reference = "Неподвижный блок без внешних сил" }
+criteria = [{ id = "покой", window = "whole", limit = { kind = "range", signal = { name = "qpos[0]", unit = "m" }, min = 0.0, max = 0.0, source = { kind = "measured", reference = "Ось неподвижна" } } }]
+[stations.block.modes.rest.windows.whole]
+start_ns = 0
+end_ns = 1000000
+max_gap_ns = 1000000
+"#,
+    );
+    block.write(
+        "installation.toml",
+        r#"
+version = 1
+[[paths]]
+station = "block"
+mode = "rest"
+path = "axis"
+source = { kind = "measured", reference = "Ось неподвижна" }
+grids = [{ id = "base", hz = 1000, source = { kind = "measured", reference = "Сетка носителя" } }]
+[electrical]
+pcb = "pcb.toml"
+"#,
+    );
+    let expected = block.report(FIXED, "");
+    block.write(
+        "campaign.toml",
+        r#"
+version = 1
+[assemblies.block]
+scope = "Неподвижный блок"
+[assemblies.block.experiments.rest]
+kind = "scenario"
+campaign = "plan.toml"
+installation = "installation.toml"
+"#,
+    );
+    let run = |board: &str| {
+        let (output, report) = block.launch(board, "");
+        assert!(output.status.success(), "{report}");
+        report["assemblies"]["block"]["runs"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|row| row["detail"]["electrical"].is_object())
+            .expect("в строке кампании есть отчёт платы")
+            .clone()
+    };
+    let row = run(FIXED);
+    assert_eq!(row["detail"]["electrical"]["assemblies"]["блок"]["pcb"], expected);
+    assert!(row["findings"].as_array().unwrap().iter().any(|finding| {
+        finding["code"] == "creepage_clearance" && finding["outcome"] == "not_analyzed"
+    }));
+    assert_ne!(row["input"], run(&format!("{FIXED}\n"))["input"]);
+}
+
+#[test]
 fn copper_without_schematic_net_and_real_short_are_input_errors() {
     let block = Block::new("net");
     let report = block.report(FIXED, "");

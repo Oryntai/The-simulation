@@ -105,6 +105,10 @@ pub enum EventKind {
         id: u64,
         due: Time,
     },
+    ControllerReady {
+        controller: String,
+        generation: u64,
+    },
     RequestDelivered {
         controller: String,
         id: u64,
@@ -295,7 +299,7 @@ impl ControlRun<'_> {
         self.state()
             .routes
             .iter()
-            .filter(|route| route.slots.is_some())
+            .filter(|route| matches!(route.slots.as_deref(), Some(super::board::PacketPlan::Calendar(_))))
             .map(|route| route.name.as_str())
     }
 
@@ -357,6 +361,7 @@ pub enum FaultMechanism {
     PowerOff,
     Pause,
     Delay,
+    Restart,
 }
 
 /// Запись предназначена для диагностического воспроизведения.

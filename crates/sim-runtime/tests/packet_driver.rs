@@ -345,6 +345,90 @@ fn esp_now(assets: &Assets) -> Runtime {
 }
 
 #[test]
+fn расчётный_esp_now_доступен_для_среды_и_отличается_от_календаря() {
+    use sim_process::{Analysis, ProcessError, SourcedRange, work::immersion::RadioEnvironment};
+    use sim_radio::dielectric::Medium;
+    use sim_runtime::process::{ProcessFrame, ProcessModel, ProcessOut, RadioPath};
+    use sim_signal::Rng;
+    use sim_world::Provenance;
+
+    #[derive(Clone)]
+    struct Layer;
+
+    impl ProcessModel for Layer {
+        fn update(&mut self, _: &ProcessFrame<'_>, _: &mut Rng) -> Result<ProcessOut, ProcessError> {
+            let mut out = ProcessOut::default();
+            out.radio.insert(
+                "прямой".into(),
+                Analysis::Analyzed {
+                    value: RadioEnvironment {
+                        medium: Medium::FreshWater { t_c: 22.0 },
+                        depth_m: 1.0,
+                    },
+                    scope: "1 м пресной воды в постановке стенда".into(),
+                },
+            );
+            Ok(out)
+        }
+
+        fn state_fingerprint(&self) -> u64 {
+            0
+        }
+    }
+
+    let port = EspRadioPort::EspNow;
+    let mut assets = Assets {
+        tx: producer(port, false),
+        rx: consumer(port, false, false),
+        profile: profile("0", "confirmation='driver'"),
+    };
+    let mut runtime = esp_now(&assets);
+    let run = control::run(&runtime).unwrap();
+    assert!(run.recorded_radio_routes().next().is_none());
+    assert!(run.simplifications().iter().any(|limit| {
+        limit.subject == "channel:прямой"
+            && limit.text.contains("Расчётный профиль ESP-NOW")
+            && limit.blocks_proof
+    }));
+    let exact = |value| SourcedRange {
+        min: value,
+        nominal: value,
+        max: value,
+        provenance: Provenance::Measured("синтетические параметры стенда".into()),
+    };
+    let path = RadioPath {
+        frequency_hz: exact(2.4e9),
+        sensitivity_dbm: exact(-80.0),
+    };
+    let mut dry = esp_now(&assets);
+    advance(&mut dry, END);
+    assert_eq!(delivered(&dry, "прямой"), [(Time(2 * MS), PAYLOAD.to_vec())]);
+    runtime.bind_process_radio("прямой", path.clone()).unwrap();
+    runtime.register_process("слой", Layer).unwrap();
+    advance(&mut runtime, END);
+    assert!(delivered(&runtime, "прямой").is_empty());
+
+    let config = format!(
+        "{}{}",
+        base(),
+        route("прямой", "esp_now", "передатчик", Some("приёмник"), port)
+    );
+    let calendar = config
+        .replace("kind='esp_now'", "kind='scheduled_radio'\nrssi_dbm=-43")
+        .replace("profile_asset=", "slots_asset=");
+    let error = install(&calendar, &assets).err().unwrap();
+    assert!(error.contains("ожидается заголовок"), "{error}");
+    assets.profile = "accepts_through_ns,delivers_at_ns\n1000000,2000000\n".into();
+    let error = install(&config, &assets).err().unwrap();
+    assert!(error.contains("профиль ESP-NOW"), "{error}");
+
+    let mut runtime = install(&calendar, &assets).unwrap();
+    let run = control::run(&runtime).unwrap();
+    assert_eq!(run.recorded_radio_routes().collect::<Vec<_>>(), ["прямой"]);
+    assert!(runtime.bind_process_radio("прямой", path).is_err());
+}
+
+#[test]
 fn wifi_и_ble_гость_читает_и_возвращает_байты_и_rssi() {
     for (kind, port, delivered_at) in [
         ("wifi", EspRadioPort::Wifi, Time(3 * MS + ATTEMPT)),

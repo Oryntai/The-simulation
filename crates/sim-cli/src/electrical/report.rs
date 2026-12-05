@@ -295,7 +295,12 @@ impl Installation {
         Ok(trials)
     }
 
-    fn load_solder(&mut self, path: &Path) -> Result<(), String> {
+    pub(crate) fn load_pcb(&mut self, path: &Path) -> Result<(), String> {
+        self.pcbs = pcb::load(path, &mut self.files, &self.schemes)?;
+        Ok(())
+    }
+
+    pub(crate) fn load_solder(&mut self, path: &Path) -> Result<(), String> {
         let setup: SolderSetup = self.files.toml(path)?;
         if setup.format != 1 || setup.instances.is_empty() {
             return Err(format!(
@@ -948,11 +953,7 @@ impl Campaign {
                 installation.load_solder(&root.join(solder))?;
             }
             if let Some(pcb) = experiment.pcb {
-                installation.pcbs = pcb::load(
-                    &root.join(pcb),
-                    &mut installation.files,
-                    &installation.schemes,
-                )?;
+                installation.load_pcb(&root.join(pcb))?;
             }
             if installation.is_empty() {
                 installation.missing.insert(id.clone());

@@ -26,8 +26,9 @@
 
 use crate::circuit::{Circuit, Kind};
 use crate::error::SimError;
+use crate::netlist::Waveform;
 use crate::mna::{
-    CapState, Engine, IndState, Method, PointCtx, PointFail, SimOptions, singular_error,
+    CapState, Engine, EngineState, IndState, Method, PointCtx, PointFail, SimOptions, singular_error,
 };
 use crate::netlist::TranSpec;
 
@@ -59,6 +60,7 @@ pub struct TranStats {
 #[derive(Clone)]
 pub struct Transient {
     eng: Engine,
+    rollback: EngineState,
     dt: f64,
     h_max: f64,
     t: f64,
@@ -66,6 +68,7 @@ pub struct Transient {
     h_hint: f64,
     sw_pending: Vec<Option<bool>>,
     source_steps: Vec<Option<f64>>,
+    breakpoint_sources: Vec<usize>,
     stats: TranStats,
     /// Предупреждения разбора и построения схемы.
     pub warnings: Vec<String>,
@@ -104,12 +107,17 @@ impl Transient {
         }
         let h_max = opts.max_step.map_or(dt, |m| m.min(dt));
         let mut eng = Engine::new(ckt, opts.sim)?;
+        let mut breakpoint_sources = Vec::new();
         // Нулевые фронты PULSE → шаг (правило SPICE: «tr, tf по умолчанию = TSTEP»).
-        for e in &mut eng.ckt.elems {
+        for (i, e) in eng.ckt.elems.iter_mut().enumerate() {
             if let Kind::Vsrc { src, .. } | Kind::Isrc { src, .. } = &mut e.kind
                 && let Some(w) = &src.wave
             {
-                src.wave = Some(w.with_default_edges(dt));
+                let wave = w.with_default_edges(dt);
+                if src.ext.is_none() {
+                    breakpoint_sources.push(i);
+                }
+                src.wave = Some(wave);
             }
         }
         if opts.uic {
@@ -121,6 +129,7 @@ impl Transient {
         let n_sw = eng.sw_on.len();
         let n_ext = eng.ext.len();
         Ok(Transient {
+            rollback: eng.save_state(),
             eng,
             dt,
             h_max,
@@ -129,6 +138,7 @@ impl Transient {
             h_hint: h_max,
             sw_pending: vec![None; n_sw],
             source_steps: vec![None; n_ext],
+            breakpoint_sources,
             stats: TranStats::default(),
             warnings: ckt.warnings.clone(),
         })
@@ -285,10 +295,10 @@ impl Transient {
         if t_end == self.t {
             return Ok(());
         }
-        let saved = self.eng.save_state();
+        self.eng.save_state_into(&mut self.rollback);
         let timing = (self.t, self.need_be, self.h_hint, self.stats);
         if let Err(error) = self.integrate(t_end) {
-            self.eng.restore_state(saved);
+            self.eng.restore_state(&mut self.rollback);
             (self.t, self.need_be, self.h_hint, self.stats) = timing;
             return Err(error);
         }
@@ -379,7 +389,7 @@ impl Transient {
                     max_iter: self.eng.opts.max_iter_tran,
                 };
                 let mut trial = self.eng.sw_on.clone();
-                let before = (!freeze && self.eng.has_vc_switches)
+                let before = (!freeze && self.eng.has_vc_switches())
                     .then(|| (self.eng.x.clone(), self.eng.nl_snapshot()));
                 match self.eng.solve_point(&ctx, &mut trial) {
                     Ok(()) => {
@@ -469,19 +479,18 @@ impl Transient {
 
     fn next_breakpoint(&self, t: f64) -> Option<f64> {
         let mut best: Option<f64> = None;
-        for e in &self.eng.ckt.elems {
-            if let Kind::Vsrc { src, .. } | Kind::Isrc { src, .. } = &e.kind
-                && src.ext.is_none()
-                && let Some(w) = &src.wave
+        for &i in &self.breakpoint_sources {
+            if let Kind::Vsrc { src, .. } | Kind::Isrc { src, .. } = &self.eng.ckt.elems[i].kind
+                && let Some(wave) = &src.wave
             {
                 // Суммы длительностей PULSE округляются отдельно от шкалы хоста.
                 // Для PWL метки даны напрямую, поэтому ищем их без сдвига.
-                let eps = if matches!(w, crate::netlist::Waveform::Pulse { .. }) {
+                let eps = if matches!(wave, Waveform::Pulse { .. }) {
                     STEP_ROUNDING * self.dt
                 } else {
                     0.0
                 };
-                if let Some(bp) = w.next_breakpoint(t, eps) {
+                if let Some(bp) = wave.next_breakpoint(t, eps) {
                     best = Some(best.map_or(bp, |b: f64| b.min(bp)));
                 }
             }
@@ -495,8 +504,8 @@ impl Transient {
         let x = &eng.x;
         let nn = eng.nn;
         let v = |n: usize| if n == 0 { 0.0 } else { x[n - 1] };
-        for e in &eng.ckt.elems {
-            match &e.kind {
+        for &i in &eng.reactive_elements {
+            match &eng.ckt.elems[i].kind {
                 Kind::Cap { a, b, c, k, .. } => {
                     let old = eng.cap[*k];
                     let vn = v(*a) - v(*b);

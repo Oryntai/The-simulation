@@ -1118,6 +1118,7 @@ fn electrical_injections(row: &PlanRow, events: &[control::Event]) -> bool {
             | FaultKind::DriveDisabled => Some(FaultAction::Drop),
             FaultKind::PowerCut => Some(FaultAction::PowerOff),
             FaultKind::ControllerHalted => Some(FaultAction::Pause),
+            FaultKind::ControllerRestart => Some(FaultAction::Restart),
             FaultKind::PacketDelay => fault.schedule.extra_delay_ns.map(FaultAction::Delay),
         };
         let mut requests = events.iter().filter_map(|event| match &event.kind {

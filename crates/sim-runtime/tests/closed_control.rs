@@ -393,7 +393,50 @@ fn faults_are_distinct_from_effect_in_model_and_trajectory() {
     let run = control::run(&rt).unwrap();
     assert!(run.events().iter().any(|e| matches!(&e.kind, EventKind::FaultRequested { id, active: true, .. } if id == "питание снято" && e.at == Time(9 * MS / 2))));
     assert!(run.events().iter().any(|e| matches!(&e.kind, EventKind::FaultApplied { id, active: true, .. } if id == "питание снято" && e.at == Time(5 * MS))));
+    assert!(run.events().iter().any(|e| matches!(&e.kind, EventKind::FaultRequested { id, active: false, .. } if id == "питание снято" && e.at == Time(6 * MS))));
+    assert!(run.events().iter().any(|e| matches!(&e.kind, EventKind::FaultApplied { id, active: false, .. } if id == "питание снято" && e.at == Time(6 * MS))));
     assert!(run.events().iter().any(|e| matches!(&e.kind, EventKind::CommandApplied { command, .. } if command.origin == CommandOrigin::Fault && command.value == 2.0 && e.at == Time(3 * MS))));
+}
+
+#[test]
+fn окна_отказов_стыкуются_от_нуля_до_горизонта() {
+    let rows = vec![(Time::ZERO, 4.0, true, Time::ZERO)];
+    let horizon = Time(3 * MS);
+    let mut cfg = feedback(20 * MS, "effort");
+    add_fault(&mut cfg, "первый", "wire:выход", 0, MS, "kind='drop'");
+    add_fault(
+        &mut cfg,
+        "второй",
+        "wire:выход",
+        MS,
+        horizon.0,
+        "kind='stuck'\nvalue=2.0",
+    );
+    let mut rt = runtime(rows);
+    install(&mut rt, &cfg, horizon, &[]);
+    assert_eq!(rt.run_until(horizon).unwrap(), Status::Running);
+    let run = control::run(&rt).unwrap();
+    let edges: Vec<_> = run
+        .events()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::FaultRequested { id, active, .. } => {
+                Some((event.at.0, id.as_str(), *active))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        edges,
+        [
+            (0, "первый", true),
+            (MS, "первый", false),
+            (MS, "второй", true),
+            (horizon.0, "второй", false)
+        ]
+    );
+    assert_eq!(velocity(&rt, Time(MS)), 0.0);
+    assert!((velocity(&rt, horizon) - 0.002).abs() < 1e-14);
 }
 
 #[test]
@@ -470,6 +513,97 @@ max_message_bytes=4096
     text.push_str(&input("нижний", "цель", 20_000_000_000));
     text.push_str(&output("низ", "нижний", "сила", "effort", "N", 2 * MS));
     text
+}
+
+#[test]
+fn перезапуск_закрывает_процесс_и_сбрасывает_очереди() {
+    let horizon = Time(28 * MS);
+    let rows = vec![
+        (Time::ZERO, 3.0, true, Time::ZERO),
+        (Time(11 * MS), 5.0, true, Time(11 * MS)),
+    ];
+    let mut cfg = external(1_100_000, 5_100_000, 0, 20 * MS, true);
+    add_fault(
+        &mut cfg,
+        "окно",
+        "controller:верхний",
+        9 * MS,
+        12 * MS,
+        "kind='restart'",
+    );
+    cfg.push_str(&format!("\n[[fault]]\nid='импульс'\ntarget='controller:верхний'\nat_ns={}\nkind='restart'\n{SOURCE}\n", 21 * MS));
+    let mut rt = runtime(rows.clone());
+    install(&mut rt, &cfg, horizon, &[]);
+    assert_eq!(rt.run_until(Time(8 * MS)).unwrap(), Status::Running);
+    let first_pid = control::worker_ids(&rt).next().unwrap();
+    let run = control::run(&rt).unwrap();
+    let events = run.events();
+    assert!(events.iter().any(
+        |e| matches!(e.kind, EventKind::ResponseSent { id: 1, due, .. } if due > Time(9 * MS))
+    ));
+    assert!(events.iter().any(
+        |e| matches!(e.kind, EventKind::RequestSent { id: 2, due, .. } if due > Time(9 * MS))
+    ));
+    assert_eq!(rt.run_until(Time(10 * MS)).unwrap(), Status::Running);
+    assert_eq!(control::worker_ids(&rt).count(), 0);
+    let stopped = rt.try_snapshot().unwrap();
+    assert_eq!(rt.run_until(Time(12 * MS)).unwrap(), Status::Running);
+    let second_pid = control::worker_ids(&rt).next().unwrap();
+    assert_ne!(second_pid, first_pid);
+    assert_eq!(
+        rt.run_until(horizon).unwrap(),
+        Status::Running,
+        "{:?}",
+        rt.failure()
+    );
+    assert_ne!(control::worker_ids(&rt).next().unwrap(), second_pid);
+
+    let run = control::run(&rt).unwrap();
+    let events = run.events();
+    let ready: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ControllerReady {
+                controller,
+                generation,
+            } if controller == "верхний" => Some((e.at, *generation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ready, [(Time(12 * MS), 1), (Time(21 * MS), 2)]);
+    for id in [1, 2] {
+        assert!(events.iter().any(|e| e.at == Time(9 * MS) &&
+            matches!(e.kind, EventKind::Rejected { id: Some(number), reason: Rejection::Disconnected, .. } if number == id)));
+    }
+    assert!(!events.iter().any(|e| e.at >= Time(9 * MS)
+        && matches!(
+            e.kind,
+            EventKind::RequestDelivered { id: 2, .. }
+                | EventKind::ResponseDelivered { id: 1 | 2, .. }
+        )));
+    assert!(events.iter().any(|e| e.at == Time(13_250_000) &&
+        matches!(e.kind, EventKind::RequestDelivered { id: 3, protocol_id: 0, sent_at, .. } if sent_at == Time(12 * MS))));
+    assert!(events.iter().any(|e| matches!(e.kind, EventKind::RequestInput { id: 3, captured_at, value, .. } if captured_at == Time(11 * MS) && value == 5.0)));
+
+    let fingerprint = run.fingerprint();
+    let recording = run.recording();
+    rt.restore(&stopped).unwrap();
+    assert_eq!(control::worker_ids(&rt).count(), 0);
+    assert_eq!(rt.run_until(horizon).unwrap(), Status::Running);
+    assert_eq!(control::run(&rt).unwrap().fingerprint(), fingerprint);
+
+    let mut replay = runtime(rows);
+    control::install_replay(
+        &mut replay,
+        &ControlConfig::parse(&cfg).unwrap(),
+        &Assets,
+        spec(horizon, &[]),
+        recording,
+    )
+    .unwrap();
+    assert_eq!(replay.run_until(horizon).unwrap(), Status::Running);
+    control::verify_replay(&replay).unwrap();
+    assert_eq!(control::worker_ids(&replay).count(), 0);
 }
 
 #[test]

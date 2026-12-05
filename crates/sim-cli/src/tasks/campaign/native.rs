@@ -50,8 +50,10 @@ struct Spec {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ElectricalExperiment {
-    profile: std::path::PathBuf,
-    horizon_ns: u64,
+    profile: Option<std::path::PathBuf>,
+    horizon_ns: Option<u64>,
+    pcb: Option<std::path::PathBuf>,
+    solder: Option<std::path::PathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -433,15 +435,28 @@ pub(super) fn run(
         }, child.as_ref());
     }
     let plan = campaign.plan(&inputs).map_err(|e| e.to_string())?;
-    let electrical_spec = spec.electrical.as_ref().map(|spec| {
-        let base = installation.parent().unwrap_or_else(|| Path::new("."));
-        (base.join(&spec.profile), Time(spec.horizon_ns))
+    let electrical_base = installation.parent().unwrap_or_else(|| Path::new("."));
+    let electrical_spec = spec.electrical.as_ref().map(|electrical| {
+        match (&electrical.profile, electrical.horizon_ns) {
+            (Some(profile), Some(end)) if end > 0 => Ok(Some((electrical_base.join(profile), Time(end)))),
+            (None, None) if electrical.pcb.is_some() || electrical.solder.is_some() => Ok(None),
+            _ => Err("для живого электрического опыта нужны профиль и положительный горизонт".to_owned()),
+        }
     });
+    let electrical_spec = electrical_spec.transpose()?.flatten();
     let mut electrical = crate::electrical::report::Installation::load(
         campaign.world_path(),
         campaign.catalog_path(),
         electrical_spec.as_ref().map(|(profile, _)| profile.as_path()),
     )?;
+    if let Some(setup) = &spec.electrical {
+        if let Some(path) = &setup.pcb {
+            electrical.load_pcb(&electrical_base.join(path))?;
+        }
+        if let Some(path) = &setup.solder {
+            electrical.load_solder(&electrical_base.join(path))?;
+        }
+    }
     let electrical_files = (!electrical.is_empty()).then(|| electrical.fingerprints());
     let build = match &electrical_files {
         Some(electrical) => Fingerprint::of(&encode((
@@ -450,9 +465,6 @@ pub(super) fn run(
         None => Fingerprint::of(&encode((plan.fingerprint(), files.fingerprints(), header.world_hash))?),
     };
     let electrical_result = if let Some((profile, end)) = electrical_spec {
-        if end == Time::ZERO {
-            return Err("нулевой горизонт электрического опыта кампании".into());
-        }
         let mut run = crate::electrical::LiveExperiment::load(
             campaign.world_path(), &profile, campaign.catalog_path(), None, end,
             crate::electrical::LivePath::Full,

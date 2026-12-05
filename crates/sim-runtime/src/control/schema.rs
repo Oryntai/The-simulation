@@ -1163,6 +1163,7 @@ pub(super) struct PacketSpec {
     pub scheduled_rssi: Option<i8>,
     pub scheduled_max_bytes: Option<usize>,
     pub slots_asset: Option<String>,
+    pub esp_now_asset: Option<String>,
     pub delay_ns: u64,
     pub max_age_ns: u64,
     pub capacity: usize,
@@ -1225,13 +1226,14 @@ pub(super) fn packet(mut t: Table) -> Result<PacketSpec, String> {
         t.number("capacity")?
     };
     let max_age_ns = t.number("max_age_ns")?;
-    let slots_asset = match kind.as_str() {
-        "scheduled_radio" => t.opt_text("slots_asset")?,
-        "esp_now" => Some(t.text("profile_asset")?),
-        _ => None,
+    let slots_asset = if kind == "scheduled_radio" {
+        t.opt_text("slots_asset")?
+    } else {
+        None
     };
+    let esp_now_asset = (kind == "esp_now").then(|| t.text("profile_asset")).transpose()?;
     // Календарь задаёт моменты доставки. Постоянная задержка задаёт другой режим канала.
-    let delay_ns = if profile.is_none() && slots_asset.is_none() {
+    let delay_ns = if profile.is_none() && slots_asset.is_none() && esp_now_asset.is_none() {
         t.number("delay_ns")?
     } else {
         0
@@ -1256,6 +1258,7 @@ pub(super) fn packet(mut t: Table) -> Result<PacketSpec, String> {
         scheduled_rssi,
         scheduled_max_bytes,
         slots_asset,
+        esp_now_asset,
         delay_ns,
         max_age_ns,
         capacity,
@@ -1383,7 +1386,7 @@ pub(super) fn delivery_slots(bytes: &[u8]) -> Result<super::board::PacketPlan, S
     let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
     let mut lines = text.lines();
     if lines.next() != Some("accepts_through_ns,delivers_at_ns") {
-        return esp_now_packet_profile(text).map(super::board::PacketPlan::esp_now);
+        return Err("ожидается заголовок accepts_through_ns,delivers_at_ns".into());
     }
     let mut slots = Vec::<DeliverySlot>::new();
     for (i, line) in lines.enumerate() {
@@ -1410,6 +1413,11 @@ pub(super) fn delivery_slots(bytes: &[u8]) -> Result<super::board::PacketPlan, S
         return Err("пустой календарь доставки".into());
     }
     Ok(super::board::PacketPlan::Calendar(slots.into()))
+}
+
+pub(super) fn esp_now_plan(bytes: &[u8]) -> Result<super::board::PacketPlan, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    esp_now_packet_profile(text).map(super::board::PacketPlan::esp_now)
 }
 
 pub(super) fn transmission(mut t: Table) -> Result<(Time, String, Vec<u8>), String> {
@@ -1442,6 +1450,7 @@ pub enum FaultAction {
     PowerOff,
     Pause,
     Delay(u64),
+    Restart,
 }
 
 #[derive(Clone, Debug)]
@@ -1469,6 +1478,7 @@ pub(super) fn fault(mut t: Table) -> Result<FaultSpec, String> {
         "stuck" => FaultAction::Stuck(t.finite("value")?),
         "power_off" => FaultAction::PowerOff,
         "pause" => FaultAction::Pause,
+        "restart" => FaultAction::Restart,
         "delay" => {
             let ns = t.number("delay_ns")?;
             if ns == 0 {

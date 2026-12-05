@@ -19,7 +19,7 @@ fn planned_fault(event: &RuntimeEvent, plan: &RunPlan<'_>) -> bool {
             id,
             target,
             action,
-            active: true,
+            active,
         },
         Some(injection),
     ) = (&event.kind, plan.fault)
@@ -34,11 +34,17 @@ fn planned_fault(event: &RuntimeEvent, plan: &RunPlan<'_>) -> bool {
         | FaultKind::PacketLoss => Some(FaultAction::Drop),
         FaultKind::PacketDelay => injection.extra_delay_ns.map(FaultAction::Delay),
         FaultKind::ControllerHalted => Some(FaultAction::Pause),
+        FaultKind::ControllerRestart => Some(FaultAction::Restart),
         FaultKind::PowerCut => Some(FaultAction::PowerOff),
+    };
+    let expected_at = if *active {
+        Some(injection.at_ns)
+    } else {
+        injection.until_ns
     };
     id == "task"
         && target == &injection.fault.node
-        && event.at == Time(injection.at_ns)
+        && Some(event.at.0) == expected_at
         && Some(*action) == expected
 }
 
@@ -142,7 +148,7 @@ pub(crate) fn events(run: &ControlRun<'_>, plan: &RunPlan<'_>) -> Vec<Event> {
                 }));
                 continue;
             }
-            EventKind::FaultRequested { .. } if planned_fault(event, plan) => {
+            EventKind::FaultRequested { active: true, .. } if planned_fault(event, plan) => {
                 requested_fault = Some(event.at);
                 continue;
             }
@@ -358,6 +364,19 @@ pub(crate) fn activity(run: &ControlRun<'_>, plan: &RunPlan<'_>) -> crate::Contr
                     .applied_faults
                     .entry(target.clone())
                     .or_insert(event.at.0);
+            }
+            EventKind::FaultRequested { active: false, .. } if planned_fault(event, plan) => {
+                result.fault_release_requested_ns = Some(event.at.0);
+            }
+            EventKind::FaultApplied {
+                id,
+                target,
+                active: false,
+            } if id == "task"
+                && result.fault_release_requested_ns.is_some()
+                && plan.fault.is_some_and(|item| item.fault.node == *target) =>
+            {
+                result.fault_released_ns = Some(event.at.0);
             }
             EventKind::PacketDelivered { route, .. } => {
                 *result.packet_deliveries.entry(route.clone()).or_default() += 1;

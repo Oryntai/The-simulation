@@ -130,8 +130,7 @@ pub(super) struct Route {
     pub radio: Option<TimedChannel>,
     pub scheduled_rssi: Option<i8>,
     pub packet_bytes: usize,
-    // Используем общий загрузчик файлов маршрутов. Различие между записанным
-    // календарём и расчётным профилем остаётся в PacketPlan.
+    // Состояние маршрута из файла календаря или расчётного профиля.
     pub slots: Option<Rc<PacketPlan>>,
     pub delay_ns: u64,
     pub capacity: usize,
@@ -197,8 +196,8 @@ impl Route {
         self.radio.is_some() || self.packet_bytes != 0
     }
 
-    fn is_esp_now(&self) -> bool {
-        self.is_radio() && self.radio.is_none() && self.scheduled_rssi.is_none()
+    pub(super) fn is_esp_now(&self) -> bool {
+        matches!(self.slots.as_deref(), Some(PacketPlan::EspNow(_)))
     }
 
     fn esp_now(&mut self) -> Result<&mut EspNowRoute, String> {
@@ -1338,7 +1337,8 @@ impl Engine {
         }
         let mut rejected_replies = Vec::new();
         if let Some(reply_channel) = &mut model.reply_channel {
-            let replies = reply_channel.advance(at)?;
+            let replies = reply_channel
+                .advance_with_link(at, |_, _, link| link_for(runtime, &name, link))?;
             for reply in replies {
                 let id = u64::from_le_bytes(
                     reply

@@ -43,6 +43,67 @@ fn full_matrix_and_independent_motion_agree() {
 }
 
 #[test]
+fn конец_временного_отказа_проверяется_относительно_начала_и_горизонта() {
+    let text = document(SAFE_TRAVEL, DEADLINE, false);
+    let at = 8 * TICK;
+    let start = format!("at_ns={at}\n");
+    for (end, error) in [
+        (at - 1, Some("until_ns должен быть позже at_ns")),
+        (at, Some("until_ns должен быть позже at_ns")),
+        (at + 1, None),
+        (HORIZON, None),
+        (HORIZON + 1, Some("until_ns выходит за горизонт")),
+    ] {
+        let text = text.replace(&start, &format!("{start}until_ns={end}\n"));
+        match error {
+            Some(message) => assert!(
+                Task::parse(&text)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(message)
+            ),
+            None => {
+                let task = Task::parse(&text).unwrap();
+                assert!(
+                    task.modes()[0]
+                        .faults
+                        .iter()
+                        .all(|fault| fault.until_ns == Some(end))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn перезапуск_добавляет_только_явно_заданный_опыт() {
+    let text = document(SAFE_TRAVEL, DEADLINE, false);
+    let changed = text.replacen("kind='controller_halted'", "kind='controller_restart'", 1);
+    let assessor = Assessor::new(
+        Task::parse(&changed).unwrap(),
+        topology(false),
+        world(PART),
+        inputs(),
+    )
+    .unwrap();
+    let restart = assessor
+        .required_cases()
+        .iter()
+        .find(|case| {
+            case.fault
+                .as_ref()
+                .is_some_and(|fault| fault.kind == FaultKind::ControllerRestart)
+        })
+        .unwrap();
+    assert_eq!(
+        assessor.plan(restart).unwrap().fault.unwrap().fault.node,
+        "регулятор"
+    );
+    assert_eq!(assessor.required_cases().len(), 8);
+}
+
+#[test]
 fn an_unrun_or_unconfigured_case_stays_in_the_matrix() {
     let assessor = assessor(SAFE_TRAVEL, DEADLINE, false);
     let nominal = execute(&assessor, &assessor.required_cases()[0], Trial::Normal);

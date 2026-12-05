@@ -267,7 +267,32 @@ impl Assessor {
             topology: Fingerprint::of(format!("{topology:?}").as_bytes()),
             seed: world.seed,
         });
-        let cases = topology.cases();
+        let mut cases = topology.cases();
+        // Перезапуск задаётся явно и не добавляет строк в прежние матрицы отказов.
+        for mode in task
+            .modes()
+            .iter()
+            .filter(|mode| topology.required_modes.contains(&mode.id))
+        {
+            for injection in mode
+                .faults
+                .iter()
+                .filter(|item| item.fault.kind == FaultKind::ControllerRestart)
+            {
+                for path in topology.paths.iter().filter(|path| {
+                    path.nodes.iter().any(|node| {
+                        node.kind == NodeKind::Controller && node.id == injection.fault.node
+                    })
+                }) {
+                    cases.push(Case {
+                        mode: mode.id.clone(),
+                        path: path.id.clone(),
+                        fault: Some(injection.fault.clone()),
+                    });
+                }
+            }
+        }
+        cases.sort();
         Ok(Self {
             task,
             topology,

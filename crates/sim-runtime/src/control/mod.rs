@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use sim_control::transport::{ProcessSpec, ProcessTransport, SessionOptions};
 use sim_control::{
     ControlContract, ControlRequest, ControlResponse, ControlTransport, Controller, Delay,
     InputKind, RequestId,
@@ -74,6 +75,32 @@ struct Node {
     last_sent_due: Time,
     last_answer: Option<Time>,
     protocol_sequence: u64,
+    generation: u64,
+    launch: Option<ProcessLaunch>,
+}
+
+#[derive(Clone)]
+struct ProcessLaunch {
+    spec: ProcessSpec,
+    options: SessionOptions,
+    max_history_bytes: Option<usize>,
+}
+
+impl ProcessLaunch {
+    fn spawn(
+        &self,
+        contract: &ControlContract,
+        on_spawn: impl FnOnce(u32),
+    ) -> Result<ProcessTransport, String> {
+        ProcessTransport::spawn_supervised(
+            self.spec.clone(),
+            contract.clone(),
+            self.options,
+            self.max_history_bytes,
+            on_spawn,
+        )
+        .map_err(|e| e.to_string())
+    }
 }
 
 trait LocalController: Controller {
@@ -224,7 +251,7 @@ impl Engine {
         if self
             .routes
             .iter()
-            .any(|route| route.name == name && route.radio.is_some())
+            .any(|route| route.name == name && (route.radio.is_some() || route.is_esp_now()))
         {
             Ok(())
         } else {
@@ -236,11 +263,7 @@ impl Engine {
 
     pub(crate) fn verify_executables(&self) -> Result<(), String> {
         for (path, expected) in self.executables.values() {
-            let image = std::fs::read(path)
-                .map_err(|error| format!("исполняемый файл {}: {error}", path.display()))?;
-            if sim_signal::fnv1a(image) != *expected {
-                return Err(format!("исполняемый файл {} изменился", path.display()));
-            }
+            verify_executable(path, *expected)?;
         }
         Ok(())
     }
@@ -399,7 +422,12 @@ impl Engine {
         active.then(|| self.faults[index].action)
     }
 
-    fn change_fault(&mut self, runtime: &Runtime, at: Time, index: usize) -> Result<(), String> {
+    fn change_fault(
+        &mut self,
+        runtime: &mut Runtime,
+        at: Time,
+        index: usize,
+    ) -> Result<(), String> {
         let edge = &self.fault_edges[index];
         let fault = self.faults[edge.index].clone();
         let active = edge.active;
@@ -419,15 +447,17 @@ impl Engine {
                 active,
             },
         );
-        if active
-            && let Some(name) = fault.target.strip_prefix("controller:")
-            && let Some(index) = self.nodes.iter().position(|node| node.spec.name == name)
-        {
+        let controller = fault
+            .target
+            .strip_prefix("controller:")
+            .and_then(|name| self.nodes.iter().position(|node| node.spec.name == name));
+        if active && let Some(index) = controller {
+            let name = self.nodes[index].spec.name.clone();
             let requests = std::mem::take(&mut self.nodes[index].requests);
             let answers = std::mem::take(&mut self.nodes[index].answers);
             self.queue.retain(|entry| !matches!(entry.0, (_, Schedule::Exchange | Schedule::Response, id) if id == index));
             for (_, id) in requests.keys().chain(answers.keys()).copied() {
-                self.rejection(at, name.into(), Some(id), Rejection::Disconnected);
+                self.rejection(at, name.clone(), Some(id), Rejection::Disconnected);
             }
         }
         if let Some(signal) = fault
@@ -462,6 +492,61 @@ impl Engine {
                 }
             }
         }
+        if fault.action == FaultAction::Restart {
+            let index = controller.expect("цель перезапуска проверена при установке");
+            if active {
+                drop(runtime.processes.remove(&index));
+                let node = &mut self.nodes[index];
+                node.protocol_sequence = 0;
+                node.last_sent_due = at;
+                node.last_answer = None;
+                for &output in &node.outputs {
+                    self.outputs[output].waiting_for_acceptance.clear();
+                }
+                self.use_fault(at, &fault.target);
+                if fault.end.is_none() {
+                    self.active.remove(&fault.target);
+                    self.start_controller(runtime, at, index)?;
+                }
+            } else {
+                self.start_controller(runtime, at, index)?;
+                self.use_fault(at, &fault.target);
+            }
+        }
+        Ok(())
+    }
+
+    fn start_controller(
+        &mut self,
+        runtime: &mut Runtime,
+        at: Time,
+        index: usize,
+    ) -> Result<(), String> {
+        let node = &mut self.nodes[index];
+        let controller = node.spec.name.clone();
+        let generation = node
+            .generation
+            .checked_add(1)
+            .ok_or("исчерпаны поколения процесса")?;
+        if self.playback.is_none() {
+            let (path, expected) = &self.executables[&index];
+            verify_executable(path, *expected)?;
+            let process = node
+                .launch
+                .as_ref()
+                .expect("параметры внешнего процесса")
+                .spawn(&node.contract, |_| {})
+                .map_err(|e| format!("перезапуск контроллера «{controller}»: {e}"))?;
+            runtime.processes.insert(index, process);
+        }
+        node.generation = generation;
+        self.push(
+            at,
+            EventKind::ControllerReady {
+                controller,
+                generation,
+            },
+        );
         Ok(())
     }
 
@@ -565,7 +650,7 @@ impl Engine {
             Some(FaultAction::Stuck(value)) => (Some(value), true),
             Some(FaultAction::PowerOff) => (Some(0.0), true),
             Some(FaultAction::Drop) => (self.fallback(index), false),
-            Some(FaultAction::Pause | FaultAction::Delay(_)) => {
+            Some(FaultAction::Pause | FaultAction::Delay(_) | FaultAction::Restart) => {
                 unreachable!("проверено при установке")
             }
             None => {
@@ -1379,6 +1464,15 @@ impl Engine {
             },
         );
     }
+}
+
+fn verify_executable(path: &std::path::Path, expected: u64) -> Result<(), String> {
+    let image = std::fs::read(path)
+        .map_err(|error| format!("исполняемый файл {}: {error}", path.display()))?;
+    if sim_signal::fnv1a(image) != expected {
+        return Err(format!("исполняемый файл {} изменился", path.display()));
+    }
+    Ok(())
 }
 
 fn add(at: Time, delay: u64) -> Result<Time, String> {

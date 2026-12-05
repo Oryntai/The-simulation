@@ -171,6 +171,10 @@ pub struct ControlActivity {
     pub resets: Vec<(u64, String)>,
     pub actions: BTreeMap<String, u64>,
     pub applied_faults: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_release_requested_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_released_ns: Option<u64>,
 }
 
 impl CaseReport {

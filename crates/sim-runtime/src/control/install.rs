@@ -26,7 +26,7 @@ use super::journal::{ControlPath, FaultMechanism, FaultTarget, RunIdentity, RunO
 use super::schema::{self, TargetKind};
 use super::{
     ControlConfig, ControlRecording, Engine, FaultAction, FaultEdge, LocalController, Node, Output,
-    Schedule, Stimulus, Target, Transmission,
+    ProcessLaunch, Schedule, Stimulus, Target, Transmission,
 };
 
 /// Подтверждённые точки модели, установленные сборщиком из результата install привода.
@@ -788,7 +788,11 @@ fn build(
                 )
             })
             .transpose()?;
-        let slots = if let Some(name) = &route.slots_asset {
+        let slots = if let Some(name) = &route.esp_now_asset {
+            let plan = schema::esp_now_plan(&read(name)?)
+                .map_err(|error| format!("профиль ESP-NOW «{name}»: {error}"))?;
+            Some(Rc::from(plan))
+        } else if let Some(name) = &route.slots_asset {
             let slots = schema::delivery_slots(&read(name)?)
                 .map_err(|error| format!("календарь «{name}»: {error}"))?;
             Some(Rc::from(slots))
@@ -803,8 +807,10 @@ fn build(
         if radio {
             limitations.push(Simplification {
                 subject: format!("channel:{}", route.name),
-                text: if slots.is_some() {
+                text: if matches!(slots.as_deref(), Some(super::board::PacketPlan::Calendar(_))) {
                     "Записанные слоты доставки. Покрытие радиоканала: NotAnalyzed".into()
+                } else if route.esp_now_asset.is_some() {
+                    "Расчётный профиль ESP-NOW. Физическое покрытие требует замеров.".into()
                 } else {
                     "Пакетное приближение, без физического слоя и моделирования стека".into()
                 },
@@ -859,7 +865,6 @@ fn build(
 
     let mut nodes = Vec::new();
     let mut processes = BTreeMap::new();
-    let mut process_specs = Vec::new();
     for item in node_specs {
         let name = item.name.clone();
         let inputs = all_inputs.remove(&name).unwrap_or_default();
@@ -885,7 +890,11 @@ fn build(
         let target = fault_target(
             &mut targets,
             format!("controller:{name}"),
-            vec![FaultMechanism::Pause],
+            if item.external.is_some() {
+                vec![FaultMechanism::Pause, FaultMechanism::Restart]
+            } else {
+                vec![FaultMechanism::Pause]
+            },
         )?;
         let mut transport_faults = Vec::new();
         if item.external.is_some() {
@@ -920,6 +929,7 @@ fn build(
             paths[i].producer_index = producer_index;
         }
         let bound = bindings.0.remove(&name);
+        let mut launch = None;
         let builtin: Option<Box<dyn LocalController>> = if let Some(external) = &item.external {
             limitations.push(Simplification {
                 subject: format!("controller:{name}"),
@@ -943,18 +953,17 @@ fn build(
                     ));
                 }
                 executables.insert(nodes.len(), (program.clone(), program_hash));
-                process_specs.push((
-                    nodes.len(),
-                    ProcessSpec { program, args },
-                    SessionOptions {
+                launch = Some(ProcessLaunch {
+                    spec: ProcessSpec { program, args },
+                    options: SessionOptions {
                         first_request: RequestId(0),
                         // Зерно протокола доступно работнику. Оно зависит только от
                         // публичной программы и имени, отдельно от генераторов мира.
                         seed: fnv1a(program_hash.to_le_bytes().into_iter().chain(name.bytes())),
                         max_message_bytes: external.max_message_bytes,
                     },
-                    external.max_history_bytes,
-                ));
+                    max_history_bytes: external.max_history_bytes,
+                });
             }
             None
         } else if let Some(controller) = bound {
@@ -981,6 +990,8 @@ fn build(
             last_sent_due: Time::ZERO,
             last_answer: None,
             protocol_sequence: 0,
+            generation: 0,
+            launch,
         });
     }
     if !bindings.0.is_empty() {
@@ -1235,17 +1246,13 @@ fn build(
             }
         }
     }
-    for (id, program, options, history) in process_specs {
-        let node = &nodes[id];
-        let process = ProcessTransport::spawn_supervised(
-            program,
-            node.contract.clone(),
-            options,
-            history,
-            |pid| source.worker_started(&node.spec.name, pid),
-        )
-        .map_err(|e| e.to_string())?;
-        processes.insert(id, process);
+    for (id, node) in nodes.iter().enumerate() {
+        if let Some(launch) = &node.launch {
+            let process = launch.spawn(&node.contract, |pid| {
+                source.worker_started(&node.spec.name, pid)
+            })?;
+            processes.insert(id, process);
+        }
     }
     let mut engine = Engine {
         identity,
@@ -1567,6 +1574,7 @@ fn schedule_faults(
             FaultAction::PowerOff => FaultMechanism::PowerOff,
             FaultAction::Pause => FaultMechanism::Pause,
             FaultAction::Delay(_) => FaultMechanism::Delay,
+            FaultAction::Restart => FaultMechanism::Restart,
         };
         if !targets
             .get(&fault.target)
@@ -1588,7 +1596,13 @@ fn schedule_faults(
         }
         if i > 0
             && faults[i - 1].target == fault.target
-            && faults[i - 1].end.is_none_or(|end| end > fault.start)
+            && faults[i - 1].end.map_or_else(
+                || {
+                    faults[i - 1].action != FaultAction::Restart
+                        || faults[i - 1].start == fault.start
+                },
+                |end| end > fault.start,
+            )
         {
             return Err(format!("пересечение отказов на «{}»", fault.target));
         }

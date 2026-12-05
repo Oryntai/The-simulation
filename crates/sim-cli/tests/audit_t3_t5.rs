@@ -272,6 +272,21 @@ fn solder_window_and_unresolved_series() {
         .unwrap();
     assert_eq!(finding["outcome"], "not_analyzed");
     assert_eq!(report["simulation"], "NotProven");
+    write_common_campaign(&stand, "[electrical]\nsolder = 'setup.toml'\n");
+    let common = stand.run("campaign.toml");
+    let row = common["assemblies"]["block"]["runs"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|row| row["detail"]["electrical"].is_object())
+        .expect("окно пайки опубликовано обычной кампанией");
+    assert_eq!(
+        row["detail"]["electrical"]["assemblies"]["block"]["solder_checks"]["стык-т5-эталон"],
+        *joint
+    );
+    assert!(row["findings"].as_array().unwrap().iter().any(|finding| {
+        finding["code"] == "solder_defect" && finding["outcome"] == "not_analyzed"
+    }));
 
     let file = "profile.toml";
     let mut profile = stand.parse(file);
@@ -422,12 +437,7 @@ fn contradictory_capacitor_voltage_blocks_assembly_verdict() {
     hit(&stand.electrical(""), code, "not_analyzed");
 }
 
-#[test]
-fn common_campaign_counts_declared_depth_failure() {
-    let code = "capacitor_stress";
-    let stand = Stand::t3("common-campaign", code, "unsafe");
-    let electrical = stand.electrical("");
-    hit(&electrical, code, "fail");
+fn write_common_campaign(stand: &Stand, electrical: &str) {
     stand.write("plan.toml", r#"
 version = 1
 world = "world.toml"
@@ -446,9 +456,7 @@ start_ns = 0
 end_ns = 1000000
 max_gap_ns = 1000000
 "#);
-    stand.write(
-        "installation.toml",
-        r#"
+    let installation = r#"
 version = 1
 [[paths]]
 station = "block"
@@ -456,8 +464,8 @@ mode = "rest"
 path = "axis"
 source = { kind = "measured", reference = "Ось неподвижна" }
 grids = [{ id = "base", hz = 1000, source = { kind = "measured", reference = "Сетка носителя" } }]
-"#,
-    );
+"#;
+    stand.write("installation.toml", &format!("{installation}{electrical}"));
     stand.write(
         "campaign.toml",
         r#"
@@ -470,6 +478,15 @@ campaign = "plan.toml"
 installation = "installation.toml"
 "#,
     );
+}
+
+#[test]
+fn common_campaign_counts_declared_depth_failure() {
+    let code = "capacitor_stress";
+    let stand = Stand::t3("common-campaign", code, "unsafe");
+    let electrical = stand.electrical("");
+    hit(&electrical, code, "fail");
+    write_common_campaign(&stand, "");
     let report = stand.run("campaign.toml");
     assert_eq!(
         report["assemblies"]["block"]["verdict"], "Rejected",

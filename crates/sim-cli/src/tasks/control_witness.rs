@@ -56,7 +56,7 @@ fn fault_class(kind: FaultKind) -> HazardClass {
         FaultKind::SensorUnavailable => HazardClass::SensorFault,
         FaultKind::WireOpen => HazardClass::WireFault,
         FaultKind::PacketDelay | FaultKind::PacketLoss => HazardClass::LinkFault,
-        FaultKind::ControllerHalted => HazardClass::ControllerHalt,
+        FaultKind::ControllerHalted | FaultKind::ControllerRestart => HazardClass::ControllerHalt,
         FaultKind::DriverDisabled | FaultKind::DriveDisabled | FaultKind::PowerCut => {
             HazardClass::OutputFault
         }

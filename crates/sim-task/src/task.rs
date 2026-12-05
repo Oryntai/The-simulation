@@ -50,6 +50,7 @@ pub enum FaultKind {
     DriveDisabled,
     PacketLoss,
     PacketDelay,
+    ControllerRestart,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -86,6 +87,7 @@ pub struct Stimulus {
 pub struct Injection {
     pub fault: Fault,
     pub at_ns: u64,
+    pub until_ns: Option<u64>,
     pub extra_delay_ns: Option<u64>,
     pub source: Source,
 }
@@ -278,6 +280,7 @@ impl Task {
                 mode.faults.push(Injection {
                     fault: fault.clone(),
                     at_ns: sweep.at_ns,
+                    until_ns: None,
                     extra_delay_ns,
                     source: sweep.source.clone(),
                 });
@@ -362,6 +365,20 @@ impl Mode {
             check_name(&injection.fault.node)?;
             injection.source.validate()?;
             self.check_window(injection.at_ns)?;
+            if let Some(end) = injection.until_ns {
+                if end <= injection.at_ns {
+                    return Err(invalid(format!(
+                        "отказ «{}»: until_ns должен быть позже at_ns",
+                        injection.fault.node
+                    )));
+                }
+                if end > self.horizon_ns {
+                    return Err(invalid(format!(
+                        "отказ «{}»: until_ns выходит за горизонт режима",
+                        injection.fault.node
+                    )));
+                }
+            }
             let delay = injection.fault.kind == FaultKind::PacketDelay;
             if !faults.insert(&injection.fault)
                 || (delay && injection.extra_delay_ns.is_none_or(|ns| ns == 0))

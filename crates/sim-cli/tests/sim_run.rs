@@ -546,6 +546,93 @@ source = { kind = "derived", reference = "После ступени 3 мс с п
 }
 
 #[test]
+fn задача_передаёт_окончание_отказа_и_переиспользует_совпадающее_окно() {
+    let stand = rotary("bounded-fault");
+    let task = fs::read_to_string(stand.path("task.toml")).unwrap();
+    let injection = r#"
+[[modes.faults]]
+fault = { node = "power:стенд/допуск", kind = "power_cut" }
+at_ns = 4000000
+until_ns = 6000000
+source = { kind = "derived", reference = "Два такта без питания." }
+"#;
+    fs::write(
+        stand.path("task.toml"),
+        task.replace("[[criteria]]", &format!("{injection}\n[[criteria]]")),
+    )
+    .unwrap();
+    let fault_row = |report: Value| {
+        report["evidence"]["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["case"]["fault"]["kind"] == "power_cut")
+            .unwrap()
+            .clone()
+    };
+    let generated = fault_row(rotary_report(&stand, 0));
+    assert_eq!(
+        generated["control"]["applied_faults"]["power:стенд/допуск"],
+        4_000_000
+    );
+    assert_eq!(
+        generated["control"]["fault_release_requested_ns"],
+        6_000_000
+    );
+    assert_eq!(generated["control"]["fault_released_ns"], 6_000_000);
+    assert!(
+        !generated["missing"].as_array().unwrap().iter().any(|item| {
+            item.as_str()
+                .unwrap()
+                .contains("отдельные диагностические отказы")
+        })
+    );
+
+    let control = fs::read_to_string(stand.path("control.toml")).unwrap();
+    fs::write(
+        stand.path("control.toml"),
+        format!(
+            r#"{control}
+[[fault]]
+id = "временное питание"
+target = "power:стенд/допуск"
+at_ns = 4000000
+until_ns = 6000000
+kind = "power_off"
+source = "То же окно в исходной схеме."
+"#
+        ),
+    )
+    .unwrap();
+    let reused = fault_row(rotary_report(&stand, 0));
+    assert_eq!(reused["control"], generated["control"]);
+    assert!(generated["journal"].is_u64());
+    assert_eq!(reused["journal"], generated["journal"]);
+
+    fs::write(stand.path("control.toml"), control).unwrap();
+    fs::write(
+        stand.path("task.toml"),
+        task.replace(
+            "[[criteria]]",
+            &format!(
+                "{}\n[[criteria]]",
+                injection.replace("until_ns = 6000000\n", "")
+            ),
+        ),
+    )
+    .unwrap();
+    let permanent = fault_row(rotary_report(&stand, 0));
+    assert!(
+        permanent["control"]
+            .get("fault_release_requested_ns")
+            .is_none()
+    );
+    assert!(permanent["control"].get("fault_released_ns").is_none());
+    assert!(permanent["journal"].is_u64());
+    assert_ne!(permanent["journal"], generated["journal"]);
+}
+
+#[test]
 fn стержень_с_другой_проводкой_и_регулятором_сходится_с_rl() {
     let f = rotary("rotary-drive");
     let result = rotary_report(&f, 0);
@@ -562,6 +649,7 @@ fn стержень_с_другой_проводкой_и_регулятором
             .any(|node| node["id"] == "power:стенд/допуск")
     );
     let data = log(&f.path("rotary.bin"));
+    assert_eq!(data.fingerprint(), 16_729_904_914_252_073_109);
     let at = |name: &str, time_ns| {
         let id = data
             .header()

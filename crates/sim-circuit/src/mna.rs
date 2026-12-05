@@ -145,10 +145,136 @@ struct CacheKey {
 struct CacheEntry {
     key: CacheKey,
     base: DMatrix<f64>,
-    lu: Option<LU<f64, Dyn, Dyn>>,
+    lu: Option<CachedLu>,
 }
 
 const CACHE_SIZE: usize = 16;
+
+// Та же перестановка строк и тот же порядок подстановки, что у LU::solve_mut.
+// Столбцы плотной матрицы и правая часть лежат подряд в памяти.
+fn solve_lu(lu: &LU<f64, Dyn, Dyn>, rhs: &mut DVector<f64>) -> bool {
+    lu.p().permute_rows(rhs);
+    let n = rhs.len();
+    let rhs = rhs.as_mut_slice();
+    let columns = lu.lu_internal().as_slice().chunks_exact(n.max(1));
+    for (i, column) in columns.clone().enumerate() {
+        let coeff = -rhs[i];
+        for (value, &l) in rhs[i + 1..].iter_mut().zip(&column[i + 1..]) {
+            *value = coeff * l + *value;
+        }
+    }
+    for (i, column) in columns.enumerate().rev() {
+        let diag = column[i];
+        if diag == 0.0 {
+            return false;
+        }
+        rhs[i] /= diag;
+        let coeff = -rhs[i];
+        for (value, &u) in rhs[..i].iter_mut().zip(&column[..i]) {
+            *value = coeff * u + *value;
+        }
+    }
+    true
+}
+
+#[derive(Clone)]
+struct CachedLu {
+    dense: LU<f64, Dyn, Dyn>,
+    sparse: Option<SparseLu>,
+}
+
+type Row = Vec<(usize, f64)>;
+
+#[derive(Clone)]
+struct SparseLu {
+    lower: Vec<Row>,
+    upper: Vec<Row>,
+    diagonal: Vec<f64>,
+}
+
+impl CachedLu {
+    fn new(base: &DMatrix<f64>) -> Self {
+        let dense = base.clone().lu();
+        let factors = dense.lu_internal();
+        let n = factors.nrows();
+        // Для небольших и плотных систем проход по сплошной памяти дешевле.
+        let sparse = (n >= 16
+            && factors.iter().all(|x| x.is_finite())
+            && factors.iter().filter(|&&x| x != 0.0).count() <= factors.len() / 4)
+            .then(|| {
+                let mut lower = Vec::with_capacity(n);
+                let mut upper = Vec::with_capacity(n);
+                for i in 0..n {
+                    let entry = |col| {
+                        let value = factors[(i, col)];
+                        (value != 0.0).then_some((col, value))
+                    };
+                    lower.push((0..i).filter_map(entry).collect());
+                    upper.push((i + 1..n).rev().filter_map(entry).collect());
+                }
+                let diagonal = factors.diagonal().as_slice().to_vec();
+                SparseLu { lower, upper, diagonal }
+            });
+        Self { dense, sparse }
+    }
+
+    fn solve(&self, rhs: &mut DVector<f64>) -> bool {
+        match &self.sparse {
+            Some(sparse) => sparse.solve(&self.dense, rhs),
+            None => solve_lu(&self.dense, rhs),
+        }
+    }
+}
+
+impl SparseLu {
+    fn solve(&self, lu: &LU<f64, Dyn, Dyn>, rhs: &mut DVector<f64>) -> bool {
+        lu.p().permute_rows(rhs);
+        let rhs = rhs.as_mut_slice();
+        let factors = lu.lu_internal();
+        for (i, row) in self.lower.iter().enumerate() {
+            rhs[i] = Self::substitute::<false>(rhs, factors, i, row);
+            if !rhs[i].is_finite() {
+                return false;
+            }
+        }
+        for (i, row) in self.upper.iter().enumerate().rev() {
+            rhs[i] = Self::substitute::<true>(rhs, factors, i, row) / self.diagonal[i];
+            if !rhs[i].is_finite() {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn substitute<const UPPER: bool>(
+        rhs: &[f64],
+        factors: &DMatrix<f64>,
+        i: usize,
+        row: &[(usize, f64)],
+    ) -> f64 {
+        let mut value = rhs[i];
+        for &(col, factor) in row {
+            value = -rhs[col] * factor + value;
+        }
+        // При округлении к ближайшему пропущенное сложение с +0 может
+        // превратить −0 в +0. Если в разреженном расчёте вышел −0, повторяем
+        // исходный порядок всех слагаемых этой строки, включая нулевые.
+        if value.to_bits() == (-0.0f64).to_bits() {
+            value = rhs[i];
+            if UPPER {
+                for col in (i + 1..rhs.len()).rev() {
+                    value = -rhs[col] * factors[(i, col)] + value;
+                }
+            } else {
+                for col in 0..i {
+                    value = -rhs[col] * factors[(i, col)] + value;
+                }
+            }
+        }
+        value
+    }
+}
 
 /// Ошибка расчёта точки: вырожденность — структурная (дробление шага не поможет).
 #[derive(Debug)]
@@ -166,6 +292,7 @@ pub(crate) struct Engine {
     pub nn: usize,
     pub n: usize,
     pub x: DVector<f64>,
+    rhs_scratch: DVector<f64>,
     pub cap: Vec<CapState>,
     pub ind: Vec<IndState>,
     pub sw_on: Vec<bool>,
@@ -173,16 +300,18 @@ pub(crate) struct Engine {
     pub junc: Vec<f64>,
     pub mos: Vec<MosState>,
     pub ext: Vec<ExtState>,
+    rhs_elements: Vec<usize>,
+    pub reactive_elements: Vec<usize>,
     cache: Vec<CacheEntry>,
     cache_next: usize,
     pub linear: bool,
-    /// Есть ключи, управляемые напряжением (для них ищется момент переключения).
-    pub has_vc_switches: bool,
+    vc_switches: Vec<usize>,
     /// Режим отдельного `.op`: источники берут DC-значения.
     pub standalone_dc: bool,
 }
 
 /// Изменяемая часть решения. Кэш LU не влияет на результат повторного шага.
+#[derive(Clone)]
 pub(crate) struct EngineState {
     x: DVector<f64>,
     cap: Vec<CapState>,
@@ -261,10 +390,13 @@ impl Engine {
         let n = nn + ckt.n_branches;
         let mut sw_on = vec![false; ckt.n_switches];
         let mut ext = vec![ExtState::default(); ckt.n_ext];
-        for e in &ckt.elems {
+        let mut rhs_elements = Vec::new();
+        let mut reactive_elements = Vec::new();
+        for (i, e) in ckt.elems.iter().enumerate() {
             match &e.kind {
                 Kind::Switch(s) => sw_on[s.s] = s.initially_on,
                 Kind::Vsrc { src, .. } | Kind::Isrc { src, .. } => {
+                    rhs_elements.push(i);
                     if let (Some(k), Some(crate::netlist::Waveform::Ext { initial })) =
                         (src.ext, &src.wave)
                     {
@@ -275,20 +407,27 @@ impl Engine {
                         };
                     }
                 }
+                Kind::Cap { .. } | Kind::Ind { .. } => {
+                    rhs_elements.push(i);
+                    reactive_elements.push(i);
+                }
                 _ => {}
             }
         }
         let linear = !ckt.is_nonlinear();
-        let has_vc_switches = ckt
+        let vc_switches = ckt
             .elems
             .iter()
-            .any(|e| matches!(&e.kind, Kind::Switch(s) if s.ctrl.is_some()));
+            .enumerate()
+            .filter_map(|(i, e)| matches!(&e.kind, Kind::Switch(s) if s.ctrl.is_some()).then_some(i))
+            .collect();
         Ok(Engine {
             ckt: ckt.clone(),
             opts,
             nn,
             n,
             x: DVector::zeros(n),
+            rhs_scratch: DVector::zeros(n),
             cap: vec![CapState::default(); ckt.n_caps],
             ind: vec![IndState::default(); ckt.n_inds],
             used_switches: sw_on.clone(),
@@ -296,10 +435,12 @@ impl Engine {
             junc: vec![0.0; ckt.n_junctions],
             mos: vec![MosState::default(); ckt.n_mos],
             ext,
+            rhs_elements,
+            reactive_elements,
             cache: Vec::new(),
             cache_next: 0,
             linear,
-            has_vc_switches,
+            vc_switches,
             standalone_dc: false,
         })
     }
@@ -317,15 +458,26 @@ impl Engine {
         }
     }
 
-    pub fn restore_state(&mut self, state: EngineState) {
-        self.x = state.x;
-        self.cap = state.cap;
-        self.ind = state.ind;
-        self.sw_on = state.sw_on;
-        self.used_switches = state.used_switches;
-        self.junc = state.junc;
-        self.mos = state.mos;
-        self.ext = state.ext;
+    pub fn save_state_into(&self, state: &mut EngineState) {
+        state.x.copy_from(&self.x);
+        state.cap.copy_from_slice(&self.cap);
+        state.ind.copy_from_slice(&self.ind);
+        state.sw_on.copy_from_slice(&self.sw_on);
+        state.used_switches.copy_from_slice(&self.used_switches);
+        state.junc.copy_from_slice(&self.junc);
+        state.mos.copy_from_slice(&self.mos);
+        state.ext.copy_from_slice(&self.ext);
+    }
+
+    pub fn restore_state(&mut self, state: &mut EngineState) {
+        std::mem::swap(&mut self.x, &mut state.x);
+        std::mem::swap(&mut self.cap, &mut state.cap);
+        std::mem::swap(&mut self.ind, &mut state.ind);
+        std::mem::swap(&mut self.sw_on, &mut state.sw_on);
+        std::mem::swap(&mut self.used_switches, &mut state.used_switches);
+        std::mem::swap(&mut self.junc, &mut state.junc);
+        std::mem::swap(&mut self.mos, &mut state.mos);
+        std::mem::swap(&mut self.ext, &mut state.ext);
     }
 
     /// Входы, использованные в принятой точке, в том числе на левой стороне скачка.
@@ -434,8 +586,8 @@ impl Engine {
         rhs.fill(0.0);
         let nn = self.nn;
         let h = ctx.h;
-        for e in &self.ckt.elems {
-            match &e.kind {
+        for &i in &self.rhs_elements {
+            match &self.ckt.elems[i].kind {
                 Kind::Vsrc { src, br, .. } => rhs[nn + br] = self.src_value(src, ctx),
                 Kind::Isrc { a, b, src } => stamp_i(rhs, *a, *b, self.src_value(src, ctx)),
                 Kind::Cap { a, b, c, k, .. } => {
@@ -553,8 +705,8 @@ impl Engine {
     /// Обновить пробные состояния ключей, управляемых напряжением. Вернуть «что-то изменилось».
     fn update_switches(&self, x: &DVector<f64>, trial: &mut [bool]) -> bool {
         let mut changed = false;
-        for e in &self.ckt.elems {
-            if let Kind::Switch(s) = &e.kind
+        for &i in &self.vc_switches {
+            if let Kind::Switch(s) = &self.ckt.elems[i].kind
                 && let Some((cp, cn)) = s.ctrl
             {
                 let vc = self.v(x, cp) - self.v(x, cn);
@@ -566,6 +718,10 @@ impl Engine {
             }
         }
         changed
+    }
+
+    pub fn has_vc_switches(&self) -> bool {
+        !self.vc_switches.is_empty()
     }
 
     /// Снимок состояний линеаризации нелинейных приборов (для отката принятого решения).
@@ -588,8 +744,8 @@ impl Engine {
         trial: &[bool],
     ) -> Option<(f64, Vec<bool>)> {
         let mut found: Vec<(f64, usize)> = Vec::new();
-        for e in &self.ckt.elems {
-            if let Kind::Switch(s) = &e.kind
+        for &i in &self.vc_switches {
+            if let Kind::Switch(s) = &self.ckt.elems[i].kind
                 && let Some((cp, cn)) = s.ctrl
                 && trial[s.s] != self.sw_on[s.s]
             {
@@ -670,6 +826,9 @@ impl Engine {
         ctx: &PointCtx,
         sw_trial: &mut Vec<bool>,
     ) -> Result<(), PointFail> {
+        if self.linear && (ctx.freeze_switches || !self.has_vc_switches()) {
+            return self.newton(ctx, sw_trial);
+        }
         let saved_junc = self.junc.clone();
         let saved_mos = self.mos.clone();
         let saved_trial = sw_trial.clone();
@@ -683,34 +842,44 @@ impl Engine {
     }
 
     fn newton(&mut self, ctx: &PointCtx, sw_trial: &mut [bool]) -> Result<(), PointFail> {
-        let mut x = self.x.clone();
-        if !ctx.freeze_switches {
-            self.update_switches(&x, sw_trial);
-        }
-        let mut rhs = DVector::zeros(self.n);
-        self.build_rhs(&mut rhs, ctx);
         let h_bits = if ctx.method == Method::Dc {
             0
         } else {
             ctx.h.to_bits()
         };
+        let update_switches = !ctx.freeze_switches && self.has_vc_switches();
+        if self.linear && !update_switches {
+            let mut rhs = std::mem::replace(&mut self.rhs_scratch, DVector::zeros(0));
+            self.build_rhs(&mut rhs, ctx);
+            let slot = self.cache_slot(ctx.method, h_bits, ctx.gmin_extra.to_bits(), sw_trial);
+            let entry = &mut self.cache[slot];
+            let lu = entry.lu.get_or_insert_with(|| CachedLu::new(&entry.base));
+            let solved = lu.solve(&mut rhs) && Self::solution_ok(&rhs);
+            if solved {
+                std::mem::swap(&mut self.x, &mut rhs);
+            }
+            self.rhs_scratch = rhs;
+            return solved.then_some(()).ok_or(PointFail::Singular);
+        }
+        let mut rhs = DVector::zeros(self.n);
+        self.build_rhs(&mut rhs, ctx);
+        let mut x = self.x.clone();
+        if update_switches {
+            self.update_switches(&x, sw_trial);
+        }
         for iter in 0..ctx.max_iter.max(1) {
             let slot = self.cache_slot(ctx.method, h_bits, ctx.gmin_extra.to_bits(), sw_trial);
             if self.linear {
                 // Линейная схема: одно решение кэшированной LU; повтор — только если
                 // ключи, управляемые напряжением, сменили состояние.
                 let entry = &mut self.cache[slot];
-                if entry.lu.is_none() {
-                    entry.lu = Some(entry.base.clone().lu());
+                let lu = entry.lu.get_or_insert_with(|| CachedLu::new(&entry.base));
+                let mut sol = rhs.clone();
+                if !lu.solve(&mut sol) || !Self::solution_ok(&sol) {
+                    return Err(PointFail::Singular);
                 }
-                let sol = entry
-                    .lu
-                    .as_ref()
-                    .and_then(|lu| lu.solve(&rhs))
-                    .filter(Self::solution_ok)
-                    .ok_or(PointFail::Singular)?;
                 x = sol;
-                let sw_changed = !ctx.freeze_switches && self.update_switches(&x, sw_trial);
+                let sw_changed = self.update_switches(&x, sw_trial);
                 if !sw_changed {
                     self.x = x;
                     return Ok(());
@@ -720,16 +889,16 @@ impl Engine {
             let mut m = self.cache[slot].base.clone();
             let mut r = rhs.clone();
             let limited = self.stamp_nonlinear(&mut m, &mut r, &x, ctx.init_junctions && iter == 0);
-            let Some(sol) = m.lu().solve(&r) else {
+            if !solve_lu(&m.lu(), &mut r) {
                 return Err(PointFail::Singular);
-            };
-            if !Self::solution_ok(&sol) {
+            }
+            if !Self::solution_ok(&r) {
                 // У нелинейной схемы бесконечности — скорее расходимость Ньютона.
                 return Err(PointFail::NoConvergence);
             }
-            let conv = !limited && iter > 0 && self.converged(&x, &sol);
-            x = sol;
-            let sw_changed = !ctx.freeze_switches && self.update_switches(&x, sw_trial);
+            let conv = !limited && iter > 0 && self.converged(&x, &r);
+            x = r;
+            let sw_changed = update_switches && self.update_switches(&x, sw_trial);
             if conv && !sw_changed {
                 self.x = x;
                 return Ok(());
@@ -1137,4 +1306,41 @@ pub fn operating_point_with(ckt: &Circuit, opts: SimOptions) -> Result<Operating
     eng.standalone_dc = true;
     eng.solve_dc(true, 0.0)?;
     Ok(OperatingPoint { eng })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CachedLu, DMatrix, DVector, solve_lu};
+
+    #[test]
+    fn подстановка_lu_совпадает_с_nalgebra_побитово() {
+        let n = 24;
+        let mut matrix = DMatrix::identity(n, n) * 3.0;
+        for i in 0..n - 1 {
+            matrix[(i + 1, i)] = -1.25;
+            matrix[(i, i + 1)] = 0.75;
+        }
+        matrix.swap_rows(0, n - 1);
+        let lu = CachedLu::new(&matrix);
+        let sparse = lu.sparse.as_ref().unwrap();
+        let bits = |v: &DVector<f64>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for rhs in [
+            DVector::from_fn(n, |i, _| (i as f64) / 7.0),
+            DVector::from_fn(n, |i, _| if i % 2 == 0 { -0.0 } else { 0.0 }),
+        ] {
+            let expected = bits(&lu.dense.solve(&rhs).unwrap());
+            let mut dense = rhs.clone();
+            assert!(solve_lu(&lu.dense, &mut dense));
+            assert_eq!(bits(&dense), expected);
+            let mut actual = rhs.clone();
+            assert!(lu.solve(&mut actual));
+            assert_eq!(bits(&actual), expected);
+            let mut trial = rhs;
+            if sparse.solve(&lu.dense, &mut trial) {
+                assert_eq!(bits(&trial), expected);
+            }
+        }
+        let singular = DMatrix::zeros(n, n).lu();
+        assert!(!solve_lu(&singular, &mut DVector::zeros(n)));
+    }
 }

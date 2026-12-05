@@ -415,19 +415,24 @@ impl Circuit {
 
     /// Индекс узла по имени (регистр не важен, `gnd` = `0`).
     pub(crate) fn find_node(&self, name: &str) -> Result<Node, SimError> {
-        let n = name.trim().to_lowercase();
-        let n = if n == "gnd" { "0".to_string() } else { n };
+        let n = name.trim();
+        if n.eq_ignore_ascii_case("gnd") {
+            return Ok(0);
+        }
         self.node_index
-            .get(&n)
+            .get(n)
+            .or_else(|| self.node_index.get(&n.to_lowercase()))
             .copied()
-            .ok_or(SimError::UnknownNode(name.to_string()))
+            .ok_or_else(|| SimError::UnknownNode(name.to_string()))
     }
 
     pub(crate) fn find_elem(&self, name: &str) -> Result<&Elem, SimError> {
+        let key = name.trim();
         self.elem_index
-            .get(&name.trim().to_lowercase())
+            .get(key)
+            .or_else(|| self.elem_index.get(&key.to_lowercase()))
             .map(|&i| &self.elems[i])
-            .ok_or(SimError::UnknownElement(name.to_string()))
+            .ok_or_else(|| SimError::UnknownElement(name.to_string()))
     }
 
     /// Видимые узлы (без земли и внутренних узлов приборов).

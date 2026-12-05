@@ -304,7 +304,13 @@ impl Setup<'_> {
                 && get("kind").and_then(toml::Value::as_str) == Some(mechanism(injection.fault.kind).1)
                 && get("at_ns").and_then(toml::Value::as_integer).and_then(|v| u64::try_from(v).ok()) == Some(injection.at_ns)
                 && get("delay_ns").and_then(toml::Value::as_integer).and_then(|v| u64::try_from(v).ok()) == injection.extra_delay_ns
-                && get("until_ns").is_none()
+                && match get("until_ns") {
+                    None => injection.until_ns.is_none(),
+                    Some(value) => value
+                        .as_integer()
+                        .and_then(|v| u64::try_from(v).ok())
+                        .is_some_and(|end| Some(end) == injection.until_ns),
+                }
         };
         let mut matching = faults.iter_mut().filter(|t| matches(t));
         let item = matching.next()?.as_table_mut()?;
@@ -570,6 +576,7 @@ fn mechanism(kind: FaultKind) -> (FaultMechanism, &'static str) {
         | FaultKind::PacketLoss => (FaultMechanism::Drop, "drop"),
         FaultKind::PacketDelay => (FaultMechanism::Delay, "delay"),
         FaultKind::ControllerHalted => (FaultMechanism::Pause, "pause"),
+        FaultKind::ControllerRestart => (FaultMechanism::Restart, "restart"),
         FaultKind::PowerCut => (FaultMechanism::PowerOff, "power_off"),
     }
 }
@@ -596,6 +603,9 @@ fn schedule(plan: &RunPlan<'_>, reuse_fault: bool) -> Result<String, String> {
         ));
         if let Some(delay) = injection.extra_delay_ns {
             text.push_str(&format!("delay_ns = {delay}\n"));
+        }
+        if let Some(end) = injection.until_ns {
+            text.push_str(&format!("until_ns = {end}\n"));
         }
     }
     Ok(text)
