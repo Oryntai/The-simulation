@@ -3,9 +3,8 @@
 //! Рука встаёт над столом камерой вниз и копит несколько кадров. Каждый пиксель — луч из оптического
 //! центра; поза камеры — прямая кинематика по энкодерам и номинальное крепление на ладони. Ошибка
 //! крепления экземпляра контроллеру неизвестна, смещение глубины — тоже: его снимает стол, высота
-//! которого известна (z = 0). Дальше точки над столом делятся на связные куски кадра. Бутылку
-//! узнаём по высоте среза горла, кружку — по высоте края. Центр бутылки — середина среза горла,
-//! центр и радиус кружки — окружность по точкам края.
+//! которого известна (z = 0). Ось бутылки подгоняется по боковой дуге этикетки и проверяется
+//! по сужению плечиков. Центр и радиусы кружки даёт окружность по точкам её края.
 
 use serde::Deserialize;
 
@@ -27,11 +26,14 @@ pub struct Camera {
     pub max_m: f64,
 }
 
-/// Что известно о предметах заранее: высота среза горла бутылки и высота кружки в пределах.
+/// Известная геометрия предметов над столом, в метрах.
 #[derive(Deserialize, Clone, Copy)]
 #[serde(deny_unknown_fields)]
 pub struct Expect {
-    pub bottle_top: f64,
+    pub label_z: [f64; 2],
+    pub label_radius: f64,
+    /// Пары [высота, радиус] внизу и вверху плечиков.
+    pub shoulder: [[f64; 2]; 2],
     pub mug_top: [f64; 2],
 }
 
@@ -39,7 +41,7 @@ pub struct Expect {
 pub struct Found {
     /// Ось бутылки на столе.
     pub bottle: [f64; 2],
-    pub bottle_top: f64,
+    pub bottle_shoulder_z: f64,
     pub mug_center: [f64; 2],
     pub mug_rim: f64,
     /// Внутренний радиус кружки по краю.
@@ -50,49 +52,72 @@ pub struct Found {
     pub table_points: usize,
 }
 
-/// Среднее нескольких кадров глубины по пикселям; дыры (ноль) не считаются.
+/// Несколько кадров глубины для отбора согласованных отсчётов по каждому пикселю.
 pub struct Stack {
-    sum: Vec<f64>,
-    count: Vec<u16>,
+    pixels: usize,
+    samples: Vec<Vec<u16>>,
     pub frames: usize,
     pub last_captured: u64,
 }
 
 impl Stack {
     pub fn new(cam: &Camera) -> Self {
-        Self { sum: vec![0.0; cam.width * cam.height], count: vec![0; cam.width * cam.height], frames: 0, last_captured: 0 }
+        Self { pixels: cam.width * cam.height, samples: Vec::new(), frames: 0, last_captured: 0 }
     }
 
     /// Добавить кадр DepthMm16 (u16 little-endian, мм; ноль — дыра).
     pub fn add(&mut self, data: &[u8], captured: u64) -> Result<(), String> {
-        if data.len() != 2 * self.sum.len() {
-            return Err(format!("кадр {} байт, ожидалось {}", data.len(), 2 * self.sum.len()));
+        if data.len() != 2 * self.pixels {
+            return Err(format!("кадр {} байт, ожидалось {}", data.len(), 2 * self.pixels));
         }
-        for (i, px) in data.as_chunks::<2>().0.iter().enumerate() {
-            let mm = u16::from_le_bytes(*px);
-            if mm != 0 {
-                self.sum[i] += f64::from(mm) / 1000.0;
-                self.count[i] += 1;
-            }
-        }
+        self.samples.push(data.as_chunks::<2>().0.iter().map(|&px| u16::from_le_bytes(px)).collect());
         self.frames += 1;
         self.last_captured = captured;
         Ok(())
     }
 
-    /// Средняя глубина как картинка PGM: ближе — светлее, дыры чёрные. Для отладки.
+    /// Сводная глубина как картинка PGM: ближе — светлее, дыры чёрные. Для отладки.
     pub fn pgm(&self, cam: &Camera) -> Vec<u8> {
         let mut out = format!("P5\n{} {}\n255\n", cam.width, cam.height).into_bytes();
-        out.extend((0..self.sum.len()).map(|i| {
-            self.depth(i).map_or(0, |d| (255.0 * (1.0 - (d - 0.1) / 0.5)).clamp(1.0, 255.0) as u8)
+        out.extend(self.depths().map(|d| {
+            d.map_or(0, |d| (255.0 * (1.0 - (d - 0.1) / 0.5)).clamp(1.0, 255.0) as u8)
         }));
         out
     }
 
-    fn depth(&self, i: usize) -> Option<f64> {
-        // Пиксель годен, если глубина была хотя бы в половине кадров.
-        (2 * usize::from(self.count[i]) >= self.frames.max(1)).then(|| self.sum[i] / f64::from(self.count[i]))
+    fn depths(&self) -> impl Iterator<Item = Option<f64>> + '_ {
+        let mut sorted = Vec::with_capacity(self.frames);
+        (0..self.pixels).map(move |i| {
+            sorted.clear();
+            sorted.extend(self.samples.iter().map(|frame| frame[i]).filter(|&mm| mm != 0));
+            sorted.sort_unstable();
+            consensus_depth(&sorted, self.frames)
+        })
     }
+}
+
+fn consensus_depth(sorted: &[u16], frames: usize) -> Option<f64> {
+    // Группа должна укладываться в 5 мм и содержать хотя бы половину всех кадров.
+    // При равной поддержке двух раздельных поверхностей пиксель остаётся дырой.
+    let (mut lo, mut best_lo, mut best_hi) = (0, 0, 0);
+    let mut ambiguous = false;
+    for hi in 1..=sorted.len() {
+        while sorted[hi - 1] - sorted[lo] > 5 {
+            lo += 1;
+        }
+        if hi - lo > best_hi - best_lo {
+            (best_lo, best_hi) = (lo, hi);
+            ambiguous = false;
+        } else if hi - lo == best_hi - best_lo && lo >= best_hi {
+            ambiguous = true;
+        }
+    }
+    let group = &sorted[best_lo..best_hi];
+    if ambiguous || group.is_empty() || group.len() < frames.div_ceil(2) {
+        return None;
+    }
+    let sum: f64 = group.iter().map(|&mm| f64::from(mm)).sum();
+    Some(sum / group.len() as f64 / 1000.0)
 }
 
 fn percentile(values: &mut [f64], q: f64) -> f64 {
@@ -148,6 +173,103 @@ fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     Some(x)
 }
 
+fn bottle_axis(points: &[Option<V3>], origin: V3, expect: &Expect) -> Result<([f64; 2], f64), String> {
+    let [z0, z1] = expect.label_z;
+    let radius = expect.label_radius;
+    // Верхние две трети пояса дают запас по высоте над краем кружки.
+    let label: Vec<V3> = points.iter().flatten().copied()
+        .filter(|p| ((z0 + (z1 - z0) / 3.0)..=(z1 - 0.002)).contains(&p[2]))
+        .collect();
+    let sample: Vec<_> = label.iter().step_by(label.len().div_ceil(48).max(1)).collect();
+    let mut best = None;
+    let mut best_count = 0;
+    for (i, a) in sample.iter().enumerate() {
+        for b in &sample[..i] {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let chord = dx.hypot(dy);
+            if !(0.025..2.0 * radius).contains(&chord) {
+                continue;
+            }
+            // Концы хорды дают два центра известного радиуса. Берём дальний от камеры.
+            let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+            let mut offset = (radius * radius - chord * chord / 4.0).sqrt() / chord;
+            if -dy * (origin[0] - mid[0]) + dx * (origin[1] - mid[1]) > 0.0 {
+                offset = -offset;
+            }
+            let center = [mid[0] - dy * offset, mid[1] + dx * offset];
+            let count = label_inliers(&label, center, origin, radius).count();
+            if count > best_count {
+                best = Some(center);
+                best_count = count;
+            }
+        }
+    }
+    let mut center = best.ok_or("бутылка не найдена: не видна дуга этикетки")?;
+    // Уточняем ось по радиальным остаткам всех согласованных точек, радиус фиксирован.
+    for _ in 0..3 {
+        let (mut xx, mut xy, mut yy, mut ex, mut ey) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for (p, distance) in label_inliers(&label, center, origin, radius) {
+            let x = (p[0] - center[0]) / distance;
+            let y = (p[1] - center[1]) / distance;
+            let e = distance - radius;
+            xx += x * x;
+            xy += x * y;
+            yy += y * y;
+            ex += x * e;
+            ey += y * e;
+        }
+        let det = xx * yy - xy * xy;
+        if det <= 1e-9 {
+            return Err("бутылка не найдена: вырожденная дуга этикетки".into());
+        }
+        center[0] += (yy * ex - xy * ey) / det;
+        center[1] += (xx * ey - xy * ex) / det;
+    }
+    let view = sub(origin, [center[0], center[1], 0.0]);
+    let horizontal = view[0].hypot(view[1]);
+    if horizontal <= 0.004 {
+        return Err("бутылка не найдена: камера над осью пояса".into());
+    }
+    let mut across = Vec::new();
+    let mut heights = Vec::new();
+    for (p, _) in label_inliers(&label, center, origin, radius) {
+        across.push((view[0] * (p[1] - center[1]) - view[1] * (p[0] - center[0])) / horizontal);
+        heights.push(p[2]);
+    }
+    if across.len() < 40
+        || percentile(&mut across, 0.95) - percentile(&mut across, 0.05) < 0.026
+        || percentile(&mut heights, 0.90) - percentile(&mut heights, 0.10) < 0.012
+    {
+        return Err("бутылка не найдена: недостаточное покрытие пояса".into());
+    }
+
+    // Проверка той же оси по плечикам: радиус должен уменьшаться с высотой.
+    let [[z0, r0], [z1, r1]] = expect.shoulder;
+    heights.clear();
+    heights.extend(points.iter().flatten().filter_map(|p| {
+        let z = p[2];
+        let expected_radius = r0 + (r1 - r0) * (z - z0) / (z1 - z0);
+        let distance = (p[0] - center[0]).hypot(p[1] - center[1]);
+        ((z0 + 0.003..=z1 - 0.003).contains(&z) && (distance - expected_radius).abs() <= 0.0035).then_some(z)
+    }));
+    if heights.len() < 20 || percentile(&mut heights, 0.90) - percentile(&mut heights, 0.10) < 0.012 {
+        return Err("бутылка не найдена: плечики не подтверждают ось этикетки".into());
+    }
+    Ok((center, percentile(&mut heights, 0.95)))
+}
+
+fn label_inliers(
+    points: &[V3], center: [f64; 2], origin: V3, radius: f64,
+) -> impl Iterator<Item = (&V3, f64)> {
+    let (vx, vy) = (origin[0] - center[0], origin[1] - center[1]);
+    let limit = -0.004 * vx.hypot(vy);
+    points.iter().filter_map(move |p| {
+        let (x, y) = (p[0] - center[0], p[1] - center[1]);
+        let distance = x.hypot(y);
+        ((distance - radius).abs() <= 0.002 && x * vx + y * vy >= limit).then_some((p, distance))
+    })
+}
+
 /// Найти бутылку и кружку по накопленным кадрам. `tcp`, `r` — поза центра захвата по энкодерам.
 pub fn find(stack: &Stack, cam: &Camera, expect: &Expect, tcp: V3, r: &Mat) -> Result<Found, String> {
     let origin = add(tcp, apply(r, cam.mount));
@@ -157,9 +279,10 @@ pub fn find(stack: &Stack, cam: &Camera, expect: &Expect, tcp: V3, r: &Mat) -> R
         apply(r, [(u - cam.cx) / cam.fx, (v - cam.cy) / cam.fy, 1.0])
     };
     // Смещение глубины по столу: на луче стола глубина известна, медиана разниц — смещение.
+    let stacked: Vec<_> = stack.depths().collect();
     let mut residuals = Vec::new();
-    for i in 0..w * h {
-        let Some(d) = stack.depth(i) else { continue };
+    for (i, &sample) in stacked.iter().enumerate() {
+        let Some(d) = sample else { continue };
         let dir = ray(i);
         if dir[2] < -0.05 {
             let table = -origin[2] / dir[2];
@@ -178,8 +301,8 @@ pub fn find(stack: &Stack, cam: &Camera, expect: &Expect, tcp: V3, r: &Mat) -> R
     let rt = transpose(r);
     let mut points: Vec<Option<V3>> = vec![None; w * h];
     let mut depth = vec![0.0; w * h];
-    for i in 0..w * h {
-        let Some(d) = stack.depth(i) else { continue };
+    for (i, sample) in stacked.into_iter().enumerate() {
+        let Some(d) = sample else { continue };
         if d > cam.max_m {
             continue;
         }
@@ -192,7 +315,14 @@ pub fn find(stack: &Stack, cam: &Camera, expect: &Expect, tcp: V3, r: &Mat) -> R
             depth[i] = d;
         }
     }
-    // Связные куски: соседи по кадру с глубиной ближе 15 мм.
+    let (center, bottle_shoulder_z) = bottle_axis(&points, origin, expect)?;
+    // Осколки глубины бутылки могут иметь высоту кружки. Исключаем её окрестность по найденной оси.
+    for point in &mut points {
+        if point.is_some_and(|p| (p[0] - center[0]).hypot(p[1] - center[1]) < expect.label_radius + 0.018) {
+            *point = None;
+        }
+    }
+    // Связные куски кружки: соседи по кадру с глубиной ближе 15 мм.
     let mut label = vec![usize::MAX; w * h];
     let mut pieces: Vec<Vec<usize>> = Vec::new();
     for start in 0..w * h {
@@ -225,32 +355,17 @@ pub fn find(stack: &Stack, cam: &Camera, expect: &Expect, tcp: V3, r: &Mat) -> R
         let mut z: Vec<f64> = piece.iter().map(|&i| points[i].expect("точка куска")[2]).collect();
         percentile(&mut z, 0.99)
     };
-    let mut bottle: Option<(usize, f64)> = None;
     let mut mug: Option<(usize, f64)> = None;
     for (id, piece) in pieces.iter().enumerate() {
         if piece.len() < 40 {
             continue;
         }
         let t = top(piece);
-        if (t - expect.bottle_top).abs() < 0.02 && bottle.is_none_or(|(b, _)| pieces[b].len() < piece.len()) {
-            bottle = Some((id, t));
-        }
         if (expect.mug_top[0]..=expect.mug_top[1]).contains(&t) && mug.is_none_or(|(m, _)| pieces[m].len() < piece.len()) {
             mug = Some((id, t));
         }
     }
-    let (b, bottle_top) = bottle.ok_or("бутылка не найдена: нет куска со срезом горла на нужной высоте")?;
     let (m, mug_rim) = mug.ok_or("кружка не найдена: нет куска с краем на нужной высоте")?;
-    // Срез горла: точки в 3 мм от верха, середина.
-    let cut: Vec<[f64; 2]> = pieces[b]
-        .iter()
-        .filter_map(|&i| points[i].filter(|p| p[2] > bottle_top - 0.003).map(|p| [p[0], p[1]]))
-        .collect();
-    if cut.len() < 20 {
-        return Err(format!("мало точек среза горла: {}", cut.len()));
-    }
-    let n = cut.len() as f64;
-    let center = cut.iter().fold([0.0; 2], |a, p| [a[0] + p[0] / n, a[1] + p[1] / n]);
     // Край кружки: точки в 4 мм от верха, окружность.
     let rim: Vec<[f64; 2]> = pieces[m]
         .iter()
@@ -263,12 +378,137 @@ pub fn find(stack: &Stack, cam: &Camera, expect: &Expect, tcp: V3, r: &Mat) -> R
     let mut radii: Vec<f64> = rim.iter().map(|p| (p[0] - mug_center[0]).hypot(p[1] - mug_center[1])).collect();
     let mug_radius = percentile(&mut radii, 0.05);
     let mug_outer = percentile(&mut radii, 0.95);
-    Ok(Found { bottle: center, bottle_top, mug_center, mug_rim, mug_radius, mug_outer, bias, table_points })
+    Ok(Found { bottle: center, bottle_shoulder_z, mug_center, mug_rim, mug_radius, mug_outer, bias, table_points })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EXPECT: Expect = Expect {
+        label_z: [0.080, 0.140],
+        label_radius: 0.0405,
+        shoulder: [[0.195, 0.040], [0.235, 0.0135]],
+        mug_top: [0.060, 0.150],
+    };
+    const CAMERA: Camera = Camera {
+        width: 424, height: 240, fx: 223.4, fy: 223.4, cx: 212.0, cy: 120.0,
+        mount: [0.0; 3], max_m: 0.8,
+    };
+    const ORIGIN: V3 = [0.45, 0.0, 0.48];
+
+    // Пересечение луча с боком цилиндра или конуса. Радиус линейно меняется по высоте.
+    fn side(ray: V3, axis: [f64; 2], [[z0, r0], [z1, r1]]: [[f64; 2]; 2]) -> Option<f64> {
+        let (x, y) = (ORIGIN[0] - axis[0], ORIGIN[1] - axis[1]);
+        let slope = (r1 - r0) / (z1 - z0);
+        let r = r0 + (ORIGIN[2] - z0) * slope;
+        let rd = ray[2] * slope;
+        let a = ray[0] * ray[0] + ray[1] * ray[1] - rd * rd;
+        let b = x * ray[0] + y * ray[1] - r * rd;
+        let c = x * x + y * y - r * r;
+        let disc = b * b - a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        [(-b - disc.sqrt()) / a, (-b + disc.sqrt()) / a].into_iter()
+            .filter(|&d| d > 0.0 && (z0..=z1).contains(&(ORIGIN[2] + d * ray[2])))
+            .min_by(f64::total_cmp)
+    }
+
+    fn depth_maps(
+        bottle: [f64; 2], mug: [f64; 2], shoulders: bool, corrupt: bool,
+    ) -> (Stack, Mat) {
+        let rotation = crate::geometry::frame([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]);
+        let mut truth = Vec::new();
+        for v in 0..CAMERA.height {
+            for u in 0..CAMERA.width {
+                let ray = apply(&rotation, [
+                    (u as f64 + 0.5 - CAMERA.cx) / CAMERA.fx,
+                    (v as f64 + 0.5 - CAMERA.cy) / CAMERA.fy, 1.0,
+                ]);
+                let table = -ORIGIN[2] / ray[2];
+                let mut hit = (table, 0);
+                let mut overlay = |d: Option<f64>, surface| {
+                    if let Some(d) = d && d < hit.0 {
+                        hit = (d, surface);
+                    }
+                };
+                let [z0, z1] = EXPECT.label_z;
+                let r = EXPECT.label_radius;
+                overlay(side(ray, bottle, [[z0, r], [z1, r]]), 1);
+                if shoulders {
+                    overlay(side(ray, bottle, EXPECT.shoulder), 2);
+                } else {
+                    // Выраженное горло есть только в отрицательном тесте.
+                    let d = (0.270 - ORIGIN[2]) / ray[2];
+                    let p = add(ORIGIN, scale(ray, d));
+                    overlay(((p[0] - bottle[0]).hypot(p[1] - bottle[1]) < 0.016).then_some(d), 0);
+                }
+                for r in [0.037, 0.041] {
+                    overlay(side(ray, mug, [[0.0, r], [0.095, r]]), 0);
+                }
+                let d = (0.095 - ORIGIN[2]) / ray[2];
+                let p = add(ORIGIN, scale(ray, d));
+                let r = (p[0] - mug[0]).hypot(p[1] - mug[1]);
+                let rim = if p[0] < mug[0] - 0.030 { 4 } else { 3 };
+                overlay((0.037..=0.041).contains(&r).then_some(d), rim);
+                truth.push((hit.0, hit.1, table));
+            }
+        }
+        let mut stack = Stack::new(&CAMERA);
+        for frame in 0..8 {
+            let mut data = Vec::new();
+            for (i, &(d, surface, table)) in truth.iter().enumerate() {
+                let phase = (i * 5 + i / CAMERA.width * 3 + frame) % 8;
+                let d = match (corrupt, surface, phase) {
+                    (true, 4, _) if i % 7 == 0 => d - 0.020,
+                    (true, 4, _) if i % 5 == 0 => 0.0,
+                    (true, 1, 0) | (true, 2, 0..=1) | (true, 3 | 4, 0..=1) => 0.0,
+                    (true, 1, 1) | (true, 2, 2..=3) => table,
+                    (true, 3 | 4, 2) => d - 0.020,
+                    _ => d,
+                };
+                let mm = if d > 0.0 { (d * 1000.0 + 2.0).round() as u16 } else { 0 };
+                data.extend(mm.to_le_bytes());
+            }
+            stack.add(&data, frame as u64).unwrap();
+        }
+        (stack, rotation)
+    }
+
+    #[test]
+    fn набор_кадров_не_рисует_поверхность_между_отсчётами() {
+        assert_eq!(consensus_depth(&[249, 250, 250, 251, 399, 400], 8), Some(0.250));
+        assert_eq!(consensus_depth(&[249, 250, 250, 251, 399, 400, 400, 401], 8), None);
+        assert_eq!(consensus_depth(&[249, 250, 251, 399], 8), None);
+    }
+
+    #[test]
+    fn находит_этикетку_и_плечики_без_горла_и_край_кружки_с_бликами() {
+        for (bottle, mug) in [
+            ([0.45, -0.10], [0.45, 0.10]),
+            ([0.40, -0.06], [0.50, 0.15]),
+            ([0.50, -0.14], [0.41, 0.06]),
+        ] {
+            let (clean, rotation) = depth_maps(bottle, mug, true, false);
+            let clean = find(&clean, &CAMERA, &EXPECT, ORIGIN, &rotation).unwrap();
+            let (damaged, rotation) = depth_maps(bottle, mug, true, true);
+            let found = find(&damaged, &CAMERA, &EXPECT, ORIGIN, &rotation).unwrap();
+            let error = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+            assert!(error(found.bottle, bottle) < 0.002, "{found:?}");
+            assert!(error(found.mug_center, mug) < 0.002, "{found:?}");
+            assert!(error(found.mug_center, clean.mug_center) < 0.001, "{found:?}");
+            assert!((found.mug_rim - 0.095).abs() < 0.002, "{found:?}");
+            assert!((found.mug_radius - 0.037).abs() < 0.002, "{found:?}");
+        }
+    }
+
+    #[test]
+    fn отклоняет_пояс_без_плечиков_при_видимом_горле() {
+        let (stack, rotation) = depth_maps([0.45, -0.1], [0.45, 0.1], false, true);
+        let err = find(&stack, &CAMERA, &EXPECT, ORIGIN, &rotation).unwrap_err();
+        assert!(err.contains("плечики"), "{err}");
+    }
 
     #[test]
     fn окружность_по_точкам_края() {

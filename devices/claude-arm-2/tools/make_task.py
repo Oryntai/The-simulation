@@ -6,8 +6,8 @@
 """
 import json, math, os
 
-from make_arm import (BOTTLE_PROFILE, LAYOUTS, MUG_FLOOR, MUG_H, MUG_R_IN, LIMITS, H_YAW, H_SHOULDER, L1,
-                      E_ROLL, L2B, TCP, TCP_Z, G, CAM_OPTICAL)
+from make_arm import (BOTTLE_PROFILE, LABEL_PROFILE, SHOULDER_PROFILE, LAYOUTS, MUG_FLOOR, MUG_H, MUG_R_IN,
+                      LIMITS, H_YAW, H_SHOULDER, L1, E_ROLL, L2B, TCP, TCP_Z, G, CAM_OPTICAL)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -28,8 +28,8 @@ DRIVES = ["поворота", "плеча", "локтя", "ротации", "з�
 # Система налива (её строит контроллер по тому, что увидел): начало — ось бутылки на столе, x — подход
 # поперёк линии «бутылка — кружка», y — к кружке, z — высота над столом.
 CARRY = {"approach": [1.0, 0.0, 0.0], "closing": [0.0, 1.0, 0.0]}
-# Взгляд на стол: камера вниз, на 48 см над столом над серединой рабочей зоны (x = 0.45 м). Оптический
-# центр — на 68 мм по оси y ладони от центра захвата (при взгляде вниз это +x мира) и на 57 мм выше.
+# Взгляд на стол: камера вниз на высоте 48 см. Бок пояса виден благодаря боковому
+# смещению бутылки относительно оптического центра во всех трёх раскладках.
 LOOK = {"p": [0.45 - CAM_OPTICAL[1], 0.0, 0.48 - (TCP_Z - CAM_OPTICAL[2])], "approach": [0.0, 0.0, -1.0],
         "closing": [0.0, 1.0, 0.0], "t": 3.0, "frames": 8}
 
@@ -111,8 +111,8 @@ def config():
         # Камера — как её знает контроллер: номинал каталога и чертежа, без ошибки крепления экземпляра.
         "camera": {"width": 424, "height": 240, "fx": 223.4, "fy": 223.4, "cx": 212.0, "cy": 120.0,
                    "mount": [CAM_OPTICAL[0], CAM_OPTICAL[1], CAM_OPTICAL[2] - TCP_Z], "max_m": 0.8},
-        # Что известно о предметах: высота среза горла бутылки и пределы высоты кружки.
-        "expect": {"bottle_top": 0.27, "mug_top": [0.06, 0.15]},
+        "expect": {"label_z": [z for z, _ in LABEL_PROFILE], "label_radius": LABEL_PROFILE[0][1],
+                   "shoulder": SHOULDER_PROFILE, "mug_top": [0.06, 0.15]},
         **({"dump": os.environ["DUMP"]} if os.environ.get("DUMP") else {}),
         "program": program(),
     }

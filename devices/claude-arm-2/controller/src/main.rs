@@ -42,7 +42,7 @@ struct Config {
     bottle: bottle::Spec,
     camera: vision::Camera,
     expect: vision::Expect,
-    /// Куда записать усреднённый кадр глубины навыка look (PGM) — для отладки.
+    /// Куда записать сводный кадр глубины навыка look (PGM) — для отладки.
     #[serde(default)]
     dump: Option<String>,
     program: Vec<Skill>,
@@ -744,9 +744,9 @@ impl Kent {
                     self.mug = Some(Mug { center: found.mug_center, rim_z: found.mug_rim, radius: found.mug_radius });
                     self.seen = Some(found);
                     self.note(t, &format!(
-                        "вижу: бутылка ({:.1}, {:.1}) мм, срез горла {:.1} мм; кружка ({:.1}, {:.1}) мм, край {:.1} мм, \
+                        "вижу: бутылка ({:.1}, {:.1}) мм, плечики до {:.1} мм; кружка ({:.1}, {:.1}) мм, край {:.1} мм, \
                          радиус {:.1}/{:.1} мм; смещение глубины {:.2} мм по {} точкам стола, кадров {}",
-                        found.bottle[0] * 1e3, found.bottle[1] * 1e3, found.bottle_top * 1e3,
+                        found.bottle[0] * 1e3, found.bottle[1] * 1e3, found.bottle_shoulder_z * 1e3,
                         found.mug_center[0] * 1e3, found.mug_center[1] * 1e3, found.mug_rim * 1e3,
                         found.mug_radius * 1e3, found.mug_outer * 1e3, found.bias * 1e3, found.table_points, stack.frames));
                     self.next_skill(t);

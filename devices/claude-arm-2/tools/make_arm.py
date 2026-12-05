@@ -491,9 +491,66 @@ def device():
 # ---------- бутылка и кружка ----------
 # Литровая ПЭТ-бутылка: корпус Ø80 до 195 мм, плечики до 235 мм, горло Ø27 (внутри 21.7 мм) до 270 мм.
 BOTTLE_PROFILE = [[0.0, 0.0395], [0.194, 0.0395], [0.234, 0.01085], [0.269, 0.01085]]
+LABEL_PROFILE = [(0.080, 0.0405), (0.140, 0.0405)]
+SHOULDER_PROFILE = [(0.195, BOTTLE_R), (0.235, 0.0135)]
 WATER_ML = 1000.0
 PET_KG = 0.035
 WATER_DENSITY_KG_M3 = 998.2
+
+
+def revolved_surface(profile, caps=False):
+    """Кольца по профилю (высота, радиус), с торцами только для объёма воды."""
+    n = 32
+    vertices = [[r * math.cos(2 * math.pi * i / n), r * math.sin(2 * math.pi * i / n), z]
+                for z, r in profile for i in range(n)]
+    faces = []
+    for offset in range(0, len(vertices) - n, n):
+        for i in range(n):
+            a, b = offset + i, offset + (i + 1) % n
+            faces.extend([[a, b, a + n], [b, b + n, a + n]])
+    if caps:
+        top = len(vertices) - n
+        for i in range(1, n - 1):
+            faces.extend([[0, i + 1, i], [top, top + i, top + i + 1]])
+    return f'{{ kind = "triangles", vertices_m = {fmt(vertices)}, faces = {fmt(faces)} }}'
+
+
+TRANSPARENT_SOURCE = (
+    "ClearGrasp arXiv:1910.02550, TransCG arXiv:2202.08471, Booster arXiv:2301.08245: "
+    "порядок величины по видимой доле дыр и ошибок на прозрачных объектах в опубликованных примерах, "
+    "без подсчёта по маскам и без калибровки D405"
+)
+PET_OPTICS = ((0.2, 0.3, 0.0, 0.0, 0.0, 0.0),
+              TRANSPARENT_SOURCE + "; сценарное разбиение ошибок ПЭТ на дыры и видимость задней поверхности, без блика")
+WATER_OPTICS = ((0.3, 0.5, 0.0, 0.0, 0.0, 0.0),
+                TRANSPARENT_SOURCE + "; для воды по аналогии задано больше пропусков и проходов, без блика")
+GLAZE_OPTICS = ((0.0, 0.0, 0.2, 0.2, 15.0, 0.02),
+                "Booster arXiv:2301.08245: по аналогии с долей заметных ошибок на бликующих участках "
+                "в примерах; глазурь непрозрачна, зона блика 15° и выброс порядка сантиметров заданы сценарно")
+
+
+def visual(geometry, pos, rgba, optics=None, rpy=None):
+    lines = ["[[links.visual]]", f"shape = {geometry}", f"pose = {pose(pos, rpy)}", f"rgba = {fmt(rgba)}"]
+    if optics is not None:
+        values, source = optics
+        fields = ("transparent_hole_probability", "through_probability", "glare_hole_probability",
+                  "glare_outlier_probability", "glare_half_angle_deg", "outlier_abs_m")
+        lines += ["[links.visual.depth_optics]",
+                  *[f'{key} = {{ value = {value}, provenance = "estimate", source = {fmt(source)} }}'
+                    for key, value in zip(fields, values)]]
+    return lines + [""]
+
+
+def water_visual(level):
+    # Внутренний профиль, срезанный на уровне воды. При низком уровне достаточно цилиндра.
+    level = min(round(level, 9), BOTTLE_PROFILE[-1][0])
+    if level <= BOTTLE_PROFILE[1][0]:
+        return shape("cylinder", (BOTTLE_PROFILE[0][1], level)), [0.0, 0.0, 0.001 + level / 2]
+    rings = [(z, r) for z, r in BOTTLE_PROFILE if z < level]
+    z0, r0 = rings[-1]
+    z1, r1 = BOTTLE_PROFILE[len(rings)]
+    rings.append((level, r0 + (r1 - r0) * (level - z0) / (z1 - z0)))
+    return revolved_surface(rings, caps=True), [0.0, 0.0, 0.001]
 
 
 def frustum(r1, r2, h):
@@ -541,14 +598,13 @@ def bottle(water_ml=WATER_ML, pet=PET_KG):
              "[links.mass]", 'kind = "explicit"', f"mass_kg = {fmt(m)}", f"com_m = {fmt(com)}",
              f"inertia_kg_m2 = {fmt([ixx, ixx, izz, 0.0, 0.0, 0.0])}",
              f'provenance = {{ estimate = "вода 998.2 кг/м³ при 20 °C, {fill}; ПЭТ {pet * 1000:g} г — {pet_source}, не взвешено" }}', ""]
-    vis = [("cylinder", (0.04, 0.195), [0.0, 0.0, 0.0975], shell),
-           ("cylinder", (0.0395, level), [0.0, 0.0, 0.001 + level / 2], [0.35, 0.6, 0.95, 0.55]),
-           ("cylinder", (0.026, 0.04), [0.0, 0.0, 0.215], shell),
-           ("cylinder", (0.0135, 0.035), [0.0, 0.0, 0.2525], shell),
-           ("cylinder", (0.0165, 0.003), [0.0, 0.0, 0.237], [0.9, 0.9, 0.95, 0.8]),
-           ("cylinder", (0.0405, 0.06), [0.0, 0.0, 0.11], [0.2, 0.45, 0.75, 0.9])]
-    for kind, size, pos_, rgba in vis:
-        lines += ["[[links.visual]]", f"shape = {shape(kind, size)}", f"pose = {pose(pos_)}", f"rgba = {fmt(rgba)}", ""]
+    water_shape, water_pos = water_visual(level)
+    lines += visual(shape("cylinder", (BOTTLE_R, 0.195)), [0.0, 0.0, 0.0975], shell, PET_OPTICS)
+    lines += visual(water_shape, water_pos, [0.35, 0.6, 0.95, 0.55], WATER_OPTICS)
+    lines += visual(revolved_surface(SHOULDER_PROFILE), [0, 0, 0], shell, PET_OPTICS)
+    lines += visual(shape("cylinder", (0.0135, 0.035)), [0.0, 0.0, 0.2525], shell, PET_OPTICS)
+    lines += visual(shape("cylinder", (0.0165, 0.003)), [0.0, 0.0, 0.237], [0.9, 0.9, 0.95, 0.8], PET_OPTICS)
+    lines += visual(revolved_surface(LABEL_PROFILE), [0, 0, 0], [0.2, 0.45, 0.75, 1.0])
     for size, pos_ in (((0.04, 0.195), [0.0, 0.0, 0.0975]), ((0.026, 0.04), [0.0, 0.0, 0.215]), ((0.0135, 0.035), [0.0, 0.0, 0.2525])):
         lines += ["[[links.collision]]", f"shape = {shape('cylinder', size)}", f"pose = {pose(pos_)}", "friction = [0.5, 0.005, 0.0001]", ""]
     # Хват: середина корпуса в осях ладони — y вдоль оси бутылки, z — направление подхода.
@@ -575,7 +631,7 @@ def mug():
     lines += ["[links.mass]", 'kind = "explicit"', f"mass_kg = {fmt(M)}", f"com_m = {fmt(c)}", f"inertia_kg_m2 = {fmt(I)}",
               'provenance = { estimate = "керамика 320 г — типичная кружка на 350 мл, не взвешено" }', ""]
     white = [0.95, 0.95, 0.93, 1.0]
-    lines += ["[[links.visual]]", f"shape = {shape('cylinder', (MUG_R_OUT, MUG_FLOOR))}", f"pose = {pose([0, 0, MUG_FLOOR / 2])}", f"rgba = {fmt(white)}", ""]
+    lines += visual(shape("cylinder", (MUG_R_OUT, MUG_FLOOR)), [0, 0, MUG_FLOOR / 2], white, GLAZE_OPTICS)
     width = 2 * math.pi * (MUG_R_IN + MUG_R_OUT) / 2 / walls * 1.08
     for i in range(walls):
         a = 2 * math.pi * i / walls
@@ -583,10 +639,10 @@ def mug():
         p = [r * math.cos(a), r * math.sin(a), MUG_FLOOR + (MUG_H - MUG_FLOOR) / 2]
         size = (MUG_R_OUT - MUG_R_IN, width, MUG_H - MUG_FLOOR)
         rpy = [0.0, 0.0, math.degrees(a)]
-        lines += ["[[links.visual]]", f"shape = {shape('box', size)}", f"pose = {pose(p, rpy)}", f"rgba = {fmt(white)}", ""]
+        lines += visual(shape("box", size), p, white, GLAZE_OPTICS, rpy)
         lines += ["[[links.collision]]", f"shape = {shape('box', size)}", f"pose = {pose(p, rpy)}", "friction = [0.6, 0.005, 0.0001]", ""]
     for size, p in (((0.006, 0.012, 0.06), [-0.068, 0.0, 0.05]), ((0.03, 0.012, 0.006), [-0.055, 0.0, 0.077]), ((0.03, 0.012, 0.006), [-0.055, 0.0, 0.023])):
-        lines += ["[[links.visual]]", f"shape = {shape('box', size)}", f"pose = {pose(p)}", f"rgba = {fmt(white)}", ""]
+        lines += visual(shape("box", size), p, white, GLAZE_OPTICS)
     lines += ["[[links.collision]]", f"shape = {shape('cylinder', (MUG_R_OUT, MUG_FLOOR))}", f"pose = {pose([0, 0, MUG_FLOOR / 2])}", "friction = [0.6, 0.005, 0.0001]", ""]
     lines += ["[[links.collision]]", f"shape = {shape('box', (0.03, 0.012, 0.06))}", f"pose = {pose([-0.058, 0.0, 0.05])}", ""]
     return "\n".join(lines)
