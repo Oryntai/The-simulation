@@ -43,8 +43,59 @@ const MUG_POSITION_MARGIN: f64 = 0.007;
 const BUS_AGE_NS: u64 = 20_000_000;
 /// Два периода D405, экспозиция 8 мс, доставка 30 мс, такт компьютера и задержка шины.
 const FRAME_AGE_NS: u64 = 2 * 33_333_334 + 8_000_000 + 30_000_000 + 4_000_000 + 1_200_000;
-/// Запас на отставание за срок команды при пределе скорости отсечки 8 рад/с.
+/// Запас на отставание за срок команды при пределе скорости отсечки 8 рад/с. Защёлка сравнивает
+/// энкодер не с командой, а с моделью привода (`DriveModel`): штатное запаздывание контура в запас не входит.
 const TRACKING_LIMIT: f64 = 8.0 * BUS_AGE_NS as f64 * 1e-9;
+/// Приводы в режиме положения по `device.toml`: П-контур положения (1/с) и предел скорости (рад/с).
+/// Поворот, плечо, локоть — 20 и 3; ротация, запястье, кисть (AK60-6) — 30 и 6.
+const DRIVE_GAIN: [f64; 6] = [20.0, 20.0, 20.0, 30.0, 30.0, 30.0];
+const DRIVE_SPEED: [f64; 6] = [3.0, 3.0, 3.0, 6.0, 6.0, 6.0];
+
+/// Где был бы исправный привод, если бы исполнял команды компьютера: П-контур с пределом скорости.
+/// На отсечке кисть ведётся 8 рад/с, а привод ходит до 6 рад/с с отставанием ω/30, так что голая
+/// разница с командой переходит 0.16 рад без всякого отказа (Д28 в DEFECTS.md).
+#[derive(Default)]
+struct DriveModel {
+    at: Option<f64>,
+    q: [f64; 6],
+    /// Модельные позы за два срока шины: команда идёт до привода и отсчёт до компьютера каждый
+    /// не дольше срока, поэтому энкодер сверяется с моделью на любом сдвиге в этом окне.
+    trail: std::collections::VecDeque<[f64; 6]>,
+}
+
+impl DriveModel {
+    fn reset(&mut self, t: f64, q: [f64; 6]) {
+        self.at = Some(t);
+        self.q = q;
+        self.trail.clear();
+        self.trail.push_back(q);
+    }
+
+    fn advance(&mut self, t: f64, command: &[f64; 6]) {
+        let Some(at) = self.at else { return self.reset(t, *command) };
+        let mut left = (t - at).max(0.0);
+        while left > 0.0 {
+            let h = left.min(1e-3);
+            for i in 0..6 {
+                let speed = (DRIVE_GAIN[i] * (command[i] - self.q[i])).clamp(-DRIVE_SPEED[i], DRIVE_SPEED[i]);
+                self.q[i] += speed * h;
+            }
+            left -= h;
+        }
+        self.at = Some(t);
+        self.trail.push_back(self.q);
+        let keep = (2.0 * BUS_AGE_NS as f64 * 1e-9 / DT).ceil() as usize + 1;
+        while self.trail.len() > keep {
+            self.trail.pop_front();
+        }
+    }
+
+    /// Наибольшее по суставам расхождение энкодера с ближайшей модельной позой окна.
+    fn error(&self, measured: &[f64; 6]) -> f64 {
+        (0..6).map(|i| self.trail.iter().map(|p| (measured[i] - p[i]).abs()).fold(f64::INFINITY, f64::min))
+            .fold(0.0, f64::max)
+    }
+}
 /// Короткий перезапуск: срок контрольной точки налитой массы и места постановки.
 const CHECKPOINT_AGE_NS: u64 = 100_000_000;
 
@@ -369,6 +420,7 @@ struct Kent {
     filtered: Option<f64>,
     pour: Option<PourState>,
     poured: f64,
+    drive: DriveModel,
     /// Разжатие с удержанием губы у упора: предел тока, А.
     open_limit: Option<f64>,
     /// Губа: прошлый отсчёт энкодера и сглаженная скорость.
@@ -437,6 +489,7 @@ impl Kent {
             filtered: None,
             pour: None,
             poured: 0.0,
+            drive: DriveModel::default(),
             open_limit: None,
             jaw_prev: None,
             jaw_speed: 0.0,
@@ -1002,6 +1055,7 @@ impl Kent {
     fn begin_recovery(&mut self, t: f64, q: [f64; 6]) {
         self.q_meas = q;
         self.q_cmd = q;
+        self.drive.reset(t, q);
         self.pose_feedback = PoseFeedback::default();
         self.path = None;
         self.look = None;
@@ -1699,8 +1753,11 @@ impl Controller for Kent {
         let echo_stale = self.inputs.echo.is_some_and(|id| now - self.safety.boot > BUS_AGE_NS
             && read(id).is_none_or(|stamp| t - stamp > BUS_AGE_NS as f64 * 1e-9));
         let lost_request = last.is_some_and(|last| now.saturating_sub(last) > BUS_AGE_NS);
+        if self.started {
+            self.drive.advance(t, &self.q_cmd);
+        }
         let tracking_lost = feedback && self.safety.loaded && self.started
-            && angles.iter().zip(self.q_cmd).any(|(actual, desired)| (actual - desired).abs() > TRACKING_LIMIT);
+            && self.drive.error(&angles) > TRACKING_LIMIT;
         let missing_shoulder = q[SHOULDER].is_none();
         let others_ready = jaw.is_some() && q.iter().enumerate()
             .all(|(i, v)| i == SHOULDER || v.is_some_and(|a| (a - self.q_cmd[i]).abs() <= TRACKING_LIMIT));
@@ -1757,6 +1814,7 @@ impl Controller for Kent {
         if !self.started {
             self.started = true;
             self.q_cmd = q;
+            self.drive.reset(t, q);
             self.since = t;
         }
         self.q_meas = q;
@@ -2088,6 +2146,41 @@ mod tests {
             Inputs { joints: [sig; 6], jaw: sig, force: [sig; 3], torque: [sig; 3], camera: sig, overhead: Some(sig), echo: None, checkpoint: None },
             Outputs { joints: std::array::from_fn(|i| ChannelId(i as u32 + 1)), gripper: ChannelId(7),
                 mass: ch, poured: ch, tilt: ch, stage: ch, seen: [ch; 4], safety: None, checkpoint: None })
+    }
+
+    #[test]
+    fn модель_привода_отличает_отставание_на_отсечке_от_остановки() {
+        // Кисть ведут 8 рад/с на 0.6 рад, как на аварийной отсечке. Привод по данным ходит до 6 рад/с
+        // с отставанием ω/30, отсчёт приходит на два срока шины позже. Это не потеря слежения.
+        let mut model = DriveModel::default();
+        let mut drive = DriveModel::default();
+        let mut command = [0.0; 6];
+        model.reset(0.0, command);
+        drive.reset(0.0, command);
+        let mut seen = std::collections::VecDeque::new();
+        let mut worst_plain: f64 = 0.0;
+        for tick in 1..=100 {
+            let t = tick as f64 * DT;
+            command[5] = (8.0 * t).min(0.6);
+            drive.advance(t, &command);
+            seen.push_back(drive.q);
+            let measured = if seen.len() > 10 { seen.pop_front().unwrap() } else { seen[0] };
+            model.advance(t, &command);
+            assert!(model.error(&measured) < 0.02, "такт {tick}: {}", model.error(&measured));
+            worst_plain = worst_plain.max((measured[5] - command[5]).abs());
+        }
+        // Прежняя проверка по голой команде здесь срабатывала.
+        assert!(worst_plain > TRACKING_LIMIT);
+        // Привод встал: расхождение с моделью растёт и переходит порог.
+        let stuck = drive.q;
+        let mut lost = false;
+        for tick in 101..=200 {
+            let t = tick as f64 * DT;
+            command[5] = 0.6 - (8.0 * (t - 100.0 * DT)).min(0.6);
+            model.advance(t, &command);
+            lost |= model.error(&stuck) > TRACKING_LIMIT;
+        }
+        assert!(lost);
     }
 
     #[test]
